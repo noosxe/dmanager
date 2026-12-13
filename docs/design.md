@@ -252,9 +252,14 @@ The frontend is a modern React SPA optimized for speed, developer efficiency, an
      * **HostConfig:** Port bindings, volume/bind mounts, restart policies, resource limits (CPU/Memory), network modes.
      * **NetworkSettings:** Assigned custom networks and network aliases.
   2. **Image Pull:** Pull the new image version from the registry using the Docker SDK.
-  3. **Stop & Remove:** Gracefully stop the running container (using a standard timeout of 15 seconds) and remove the container resource.
+  3. **Stop & Rename Aside:** Gracefully stop the running container (using a standard timeout of 15 seconds) and rename it, so the replacement can take its name. It is kept until the replacement is running and recorded.
   4. **Container Re-Creation:** Create the new container utilizing the *exact same configuration templates* extracted in Step 1, updating only the `Image` identifier field.
-  5. **Start:** Start the container under the identical name, maintaining all network scopes, volume bindings, and port access points.
+  5. **Start:** Start the container under the identical name, maintaining all network scopes, volume bindings, and port access points. A container that was stopped stays stopped.
+  6. **Record Swap:** In one SQLite transaction, move the container's row to the new ID, keeping `auto_update`, `latest_image_digest` and `last_checked_at`. The Docker event monitor writes rows concurrently and has usually inserted one for the new ID already, with default settings; the transaction replaces it. If the old row is gone, the new one is written from the values read before the upgrade.
+  7. **Remove:** Delete the old container.
+* **Rollback:** If a step after the rename fails, the new container is removed and the old one gets its name and run state back. Each rollback step is logged, and the returned error (also used in the audit entry and the failure notification) says whether the upgrade was fully rolled back.
+
+---
 
 ### 4.3. Initial Server Bootstrapping & Admin Setup
 1. **Status Check:** At launch, the React frontend issues an unauthenticated request to a specific initialization checking endpoint (e.g., `AuthService/GetServerStatus`).

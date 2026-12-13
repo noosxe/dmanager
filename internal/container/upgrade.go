@@ -17,6 +17,7 @@ import (
 	"dmanager/internal/auth"
 	"dmanager/internal/db"
 	v1 "dmanager/internal/gen/proto/dmanager/v1"
+	"dmanager/internal/managed"
 )
 
 // UpgradeContainer pulls the latest image tag digest and recreates the container preserving its parameters.
@@ -189,19 +190,37 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 
 	// rollback removes the half-made replacement (if any), restores the old
 	// container's name and starts it again when it was running. It uses a
-	// context that survives cancellation of the request.
-	rollback := func(newID string) {
+	// context that survives cancellation of the request. It returns the error to
+	// report: cause, plus whether the old container was actually restored.
+	rollback := func(newID string, cause error) error {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
+		s.logger.Warn("Rolling back container upgrade", "container_id", containerID, "container_name", containerName)
+		restored := true
 		if newID != "" {
-			if _, rmErr := s.dockerClient.ContainerRemove(rctx, newID, client.ContainerRemoveOptions{Force: true}); rmErr != nil {
+			if _, rmErr := s.dockerClient.ContainerRemove(rctx, newID, client.ContainerRemoveOptions{Force: true}); rmErr != nil && !cerrdefs.IsNotFound(rmErr) {
+				restored = false
 				s.logger.Error("Upgrade rollback: failed to remove new container", "container_id", newID, "error", rmErr)
+			} else {
+				s.logger.Info("Upgrade rollback: removed new container", "container_id", newID)
 			}
 		}
 		if _, rnErr := s.dockerClient.ContainerRename(rctx, containerID, client.ContainerRenameOptions{NewName: containerName}); rnErr != nil {
+			restored = false
 			s.logger.Error("Upgrade rollback: failed to restore old container name", "container_id", containerID, "container_name", containerName, "error", rnErr)
+		} else {
+			s.logger.Info("Upgrade rollback: restored old container name", "container_id", containerID, "container_name", containerName)
 		}
-		s.restartIfWasRunning(rctx, containerID, containerName, wasRunning)
+		if !s.restartIfWasRunning(rctx, containerID, containerName, wasRunning) {
+			restored = false
+		}
+
+		if !restored {
+			s.logger.Error("Upgrade rollback incomplete: check the container on the Docker host", "container_id", containerID, "container_name", containerName, "aside_name", asideName, "cause", cause)
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("upgrade failed and could not be fully rolled back, check the container: %w", cause))
+		}
+		s.logger.Warn("Container upgrade rolled back: the old container is restored and no update was applied", "container_id", containerID, "container_name", containerName, "cause", cause)
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("upgrade rolled back: %w", cause))
 	}
 
 	// 8. Re-create the container
@@ -209,8 +228,7 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 	created, createErr := s.dockerClient.ContainerCreate(ctx, createOpts)
 	if createErr != nil {
 		s.logger.Error("Container upgrade failed: re-create container failed", "container_name", containerName, "error", createErr)
-		rollback("")
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to re-create container: %w", createErr))
+		return nil, rollback("", fmt.Errorf("failed to re-create container: %w", createErr))
 	}
 
 	// Connect any additional networks
@@ -221,9 +239,8 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 		}
 		if _, netConnectErr := s.dockerClient.NetworkConnect(ctx, netName, connectOpts); netConnectErr != nil {
 			// Clean up the created container if networking setup fails to prevent zombie containers
-			s.logger.Error("Container upgrade failed: connect additional network failed, rolling back upgrade", "container_name", containerName, "network", netName, "error", netConnectErr)
-			rollback(created.ID)
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to connect container to network %s: %w", netName, netConnectErr))
+			s.logger.Error("Container upgrade failed: connect additional network failed", "container_name", containerName, "network", netName, "error", netConnectErr)
+			return nil, rollback(created.ID, fmt.Errorf("failed to connect container to network %s: %w", netName, netConnectErr))
 		}
 	}
 
@@ -232,60 +249,34 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 	if wasRunning {
 		if _, startErr := s.dockerClient.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); startErr != nil {
 			s.logger.Error("Container upgrade failed: start upgraded container failed", "container_name", containerName, "error", startErr)
-			rollback(created.ID)
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to start upgraded container: %w", startErr))
+			return nil, rollback(created.ID, fmt.Errorf("failed to start upgraded container: %w", startErr))
 		}
 		newState = "running"
 		s.logger.Info("Upgraded container started successfully", "container_id", created.ID, "container_name", containerName, "image", imageRef)
 	}
 
-	// 10. Inspect new container to get its actual state
-	newInspect, err := s.dockerClient.ContainerInspect(ctx, created.ID, client.ContainerInspectOptions{})
-	if err == nil && newInspect.Container.State != nil {
+	// 10. Inspect new container to get its actual state and labels
+	newInspect, inspectErr := s.dockerClient.ContainerInspect(ctx, created.ID, client.ContainerInspectOptions{})
+	if inspectErr == nil && newInspect.Container.State != nil {
 		newState = string(newInspect.Container.State.Status)
 	}
-
-	// Update the database record in place (atomically swaps container ID and
-	// preserves auto_update, avoiding the race condition of delete-then-insert)
-	result, err := queries.UpdateContainerForUpgrade(ctx, db.UpdateContainerForUpgradeParams{
-		ID:            created.ID,
-		Name:          containerName,
-		Image:         imageRef,
-		ImageID:       newImageID,
-		State:         newState,
-		LastUpdatedAt: time.Now(),
-		ID_2:          containerID,
-	})
-	if err != nil {
-		s.logger.Error("Container upgrade failed: update container record in DB failed", "container_id", containerID, "new_container_id", created.ID, "error", err)
-		rollback(created.ID)
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to update container record in DB: %w", err))
+	var newLabels *string
+	if inspectErr == nil && newInspect.Container.Config != nil {
+		encoded := managed.EncodeLabels(newInspect.Container.Config.Labels)
+		newLabels = &encoded
 	}
 
-	// If the in-place update found no rows (e.g., the event monitor processed a
-	// destroy event and already deleted the old record), fall back to an upsert
-	// that still writes the preserved auto_update value.
-	rowsAffected, _ := result.RowsAffected()
-	if rowsAffected == 0 {
-		s.logger.Warn("Container upgrade: old record not found for in-place update, falling back to upsert", "old_container_id", containerID, "new_container_id", created.ID)
-		saveParams := db.SaveContainerParams{
-			ID:                created.ID,
-			Name:              containerName,
-			Image:             imageRef,
-			ImageID:           newImageID,
-			State:             newState,
-			AutoUpdate:        existing.AutoUpdate,
-			UpdateAvailable:   0,
-			LatestImageDigest: existing.LatestImageDigest,
-			LastCheckedAt:     existing.LastCheckedAt,
-			LastUpdatedAt:     time.Now(),
-			UpdatedAt:         time.Now(),
-		}
-		if saveErr := queries.SaveContainer(ctx, saveParams); saveErr != nil {
-			s.logger.Error("Container upgrade failed: fallback save to DB failed", "container_id", created.ID, "container_name", containerName, "error", saveErr)
-			rollback(created.ID)
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to save upgraded container to DB: %w", saveErr))
-		}
+	// 11. Move the database record from the old container ID to the new one
+	if swapErr := s.swapContainerRecord(ctx, existing, recordSwap{
+		newID:   created.ID,
+		name:    containerName,
+		image:   imageRef,
+		imageID: newImageID,
+		state:   newState,
+		labels:  newLabels,
+	}); swapErr != nil {
+		s.logger.Error("Container upgrade failed: update container record in DB failed", "container_id", containerID, "new_container_id", created.ID, "error", swapErr)
+		return nil, rollback(created.ID, fmt.Errorf("failed to update container record in DB: %w", swapErr))
 	}
 
 	// The replacement is running and recorded: the old container can go now.
@@ -295,7 +286,7 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 		s.logger.Warn("Upgrade succeeded but old container could not be removed", "container_id", containerID, "aside_name", asideName, "error", removeErr)
 	}
 
-	// 11. Broadcast database synchronization events to streaming clients
+	// 12. Broadcast database synchronization events to streaming clients
 	// If the container ID changed, notify clients to remove the old entry
 	if created.ID != containerID {
 		s.broker.Publish(&v1.StreamContainersResponse{
@@ -334,14 +325,19 @@ func upgradeAsideName(name, id string) string {
 }
 
 // restartIfWasRunning starts the old container again after a failed upgrade
-// step, if it was running before the upgrade stopped it.
-func (s *Service) restartIfWasRunning(ctx context.Context, containerID, name string, wasRunning bool) {
+// step, if it was running before the upgrade stopped it. It reports whether the
+// container is back in its previous run state.
+func (s *Service) restartIfWasRunning(ctx context.Context, containerID, name string, wasRunning bool) bool {
 	if !wasRunning {
-		return
+		s.logger.Info("Upgrade rollback: old container was not running, leaving it stopped", "container_id", containerID, "container_name", name)
+		return true
 	}
 	if _, err := s.dockerClient.ContainerStart(ctx, containerID, client.ContainerStartOptions{}); err != nil {
 		s.logger.Error("Upgrade rollback: failed to restart old container", "container_id", containerID, "container_name", name, "error", err)
+		return false
 	}
+	s.logger.Info("Upgrade rollback: restarted old container", "container_id", containerID, "container_name", name)
+	return true
 }
 
 // auditUpgrade records one audit entry per container upgrade (design.md
