@@ -285,7 +285,35 @@ does not conflict with a key file.
 
 ## Upgrading
 
-### Passkey changes (next release)
+### To v0.11.0
+
+The database migrations (`00011`–`00013`) run automatically at startup.
+
+**Container upgrades work again**
+
+- In v0.10.0, container upgrades, auto-updates included, failed with `UNIQUE constraint failed: containers.id`
+  and were rolled back. The log showed the database error, but not that the old container had been restored, and
+  the old containers kept running on their old images.
+- After upgrading dmanager, run the pending updates again. Containers with auto-update on are retried at the
+  next scheduled check (`scheduler.interval_minutes`).
+- Check each container's auto-update setting. It is stored per container ID, so a database restored from another
+  host, or a container recreated outside dmanager, starts with it off.
+- A failed upgrade is now logged step by step, including whether the old container was restored.
+
+**Action needed behind more than one proxy**
+
+- **The client address is read from the right of `X-Forwarded-For`.** Earlier versions used the leftmost entry,
+  which the client controls. With `server.trusted_proxy: true`, dmanager now takes the entry
+  `server.trusted_proxy_hops` positions from the right (default `1`).
+  - One proxy (a single nginx, Caddy or Traefik): no change needed.
+  - Two or more proxies that each append to the header: set `server.trusted_proxy_hops`
+    (`DMANAGER_SERVER_TRUSTED_PROXY_HOPS`) to that number, for example `2` for Cloudflare in front of nginx.
+    Otherwise all clients appear to come from the outer proxy's address and share its rate limits.
+  - Each proxy must append to the header (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`;
+    Caddy and Traefik do by default). A proxy that forwards the client's header unchanged, or a hop count that is
+    too high, lets clients choose their own address.
+
+**Passkey changes**
 
 - **Non-discoverable passkeys are not detected.** New registrations now require a discoverable credential and fail with a clear message otherwise. Passkeys registered earlier as non-discoverable are not detected: they never worked for sign-in (which is username-less) and can be deleted in Settings.
 - **Counter regressions no longer block sign-in.** A passkey whose counter goes backwards or resets now signs in and shows a warning badge in Settings (see [Security](security.md#25-webauthn--passkey-security-model)).
@@ -294,7 +322,8 @@ does not conflict with a key file.
 - **User handles.** Migration `00013` adds `users.webauthn_user_id`. Users who already have passkeys keep the legacy handle, so their passkeys keep working; users without passkeys get a random handle when they first register one. Rolling back to an older release keeps working for legacy users only.
 - **Deleting a passkey can sign out other sessions.** The Settings dialog ticks "Also sign out all other sessions" by default.
 - **Generic sign-in error.** Failed passkey sign-ins show one message; the reason is in the audit log.
-- **Set `server.trusted_proxy` behind a reverse proxy.** Passkey sign-in start requests are limited to 20 per minute per client address; without the setting all clients share the proxy's address. dmanager trusts only the entries your proxies appended to `X-Forwarded-For`, counted from the right: set `server.trusted_proxy_hops` to the number of proxies (`1` for a single nginx, Caddy or Traefik; `2` for Cloudflare plus nginx). Each proxy must append to the header (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`; Caddy and Traefik do by default). A proxy that forwards the client's header unchanged, or too few hops, lets clients choose their own address.
+- **Set `server.trusted_proxy` behind a reverse proxy.** Passkey sign-in start requests are now limited to 20 per
+  minute per client address; without the setting all clients share the proxy's address.
 
 ### To v0.10.0
 
