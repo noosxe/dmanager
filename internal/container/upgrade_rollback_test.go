@@ -21,7 +21,10 @@ import (
 	v1 "dmanager/internal/gen/proto/dmanager/v1"
 )
 
-const testOldImageID = "sha256:old"
+const (
+	testOldImageID = "sha256:old"
+	testNewImageID = "sha256:new"
+)
 
 // TestUpgradeContainerStartFailureRestoresOld verifies the old container is
 // kept (renamed aside) until the replacement runs, and that a failed start
@@ -154,6 +157,7 @@ func TestUpgradeContainerStartFailureRestoresOld(t *testing.T) {
 // cannot restore the old container is not reported as a successful one.
 func TestUpgradeContainerIncompleteRollbackIsReported(t *testing.T) {
 	dbConn, queries := newTestDB(t)
+	var logs bytes.Buffer
 
 	const (
 		oldID = "old-container-123"
@@ -193,12 +197,144 @@ func TestUpgradeContainerIncompleteRollbackIsReported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("docker client: %v", err)
 	}
-	svc := NewService(dbConn, NewBroker(), dockerClient, slog.Default(), nil, nil)
+	svc := NewService(dbConn, NewBroker(), dockerClient, slog.New(slog.NewTextHandler(&logs, nil)), nil, nil)
 	adminCtx := auth.WithUser(context.Background(), db.User{Role: roleAdmin})
 
 	_, err = svc.UpgradeContainer(adminCtx, connect.NewRequest(&v1.UpgradeContainerRequest{Id: oldID}))
 	if err == nil || !strings.Contains(err.Error(), "could not be fully rolled back") {
 		t.Fatalf("expected an incomplete rollback to be reported, got: %v", err)
+	}
+	if want := `level=ERROR msg="Upgrade rollback incomplete`; !strings.Contains(logs.String(), want) {
+		t.Errorf("missing log line %s in:\n%s", want, logs.String())
+	}
+}
+
+// TestUpgradeContainerRecordSwapFailureRollsBack verifies a failing database
+// swap, after the replacement is already running, restores the old container
+// and leaves both records as they were.
+func TestUpgradeContainerRecordSwapFailureRollsBack(t *testing.T) {
+	dbConn, queries := newTestDB(t)
+	ctx := context.Background()
+	var logs bytes.Buffer
+
+	const (
+		oldID  = "old-container-123"
+		newID  = "new-container-999"
+		name   = "upgrade-swap-failure-test"
+		digest = "sha256:digest"
+	)
+	checkedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := queries.SaveContainer(ctx, db.SaveContainerParams{
+		ID: oldID, Name: name, Image: testImageNginx, ImageID: testOldImageID,
+		State: stateRunning, AutoUpdate: 1, UpdateAvailable: 1,
+		LatestImageDigest: digest, LastCheckedAt: checkedAt, UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// Fails the move of the old row, after the monitor's row has been deleted
+	// inside the same transaction.
+	if _, err := dbConn.ExecContext(ctx, `CREATE TRIGGER fail_swap BEFORE UPDATE OF id ON containers
+		BEGIN SELECT RAISE(ABORT, 'swap refused'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	var mu sync.Mutex
+	var calls []string
+	record := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, s)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := r.URL.Path
+		switch {
+		case strings.HasSuffix(p, "/_ping"):
+			w.Header().Set("API-Version", "1.45")
+			_, _ = w.Write([]byte("OK"))
+		case r.Method == http.MethodGet && strings.HasSuffix(p, "/containers/"+oldID+"/json"):
+			_, _ = fmt.Fprintf(w, `{"Id":"%s","Name":"/%s","Image":"sha256:old","Config":{"Image":"%s"},"State":{"Status":"running","Running":true},"HostConfig":{}}`, oldID, name, testImageNginx)
+		case r.Method == http.MethodGet && strings.HasSuffix(p, "/containers/"+newID+"/json"):
+			_, _ = fmt.Fprintf(w, `{"Id":"%s","Name":"/%s","Config":{"Image":"%s"},"State":{"Status":"running","Running":true}}`, newID, name, testImageNginx)
+		case strings.HasSuffix(p, "/images/create"):
+			_, _ = w.Write([]byte(`{"status":"pulling..."}`))
+		case strings.HasSuffix(p, "/images/"+testImageNginx+"/json"):
+			_, _ = w.Write([]byte(`{"Id":"sha256:new"}`))
+		case strings.HasSuffix(p, "/containers/create"):
+			if err := queries.UpsertContainerFromEvent(ctx, db.UpsertContainerFromEventParams{
+				ID: newID, Name: name, Image: testImageNginx, ImageID: testNewImageID, State: "created", Labels: "{}",
+			}); err != nil {
+				t.Errorf("monitor upsert: %v", err)
+			}
+			record("create")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"Id":"%s"}`, newID)
+		case strings.HasSuffix(p, "/containers/"+oldID+"/rename"):
+			record("rename-old:" + r.URL.Query().Get("name"))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			record(r.Method + " " + p[strings.Index(p, "/containers/"):])
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+
+	dockerClient, err := client.New(client.WithHost(server.URL), client.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatalf("docker client: %v", err)
+	}
+	svc := NewService(dbConn, NewBroker(), dockerClient, slog.New(slog.NewTextHandler(&logs, nil)), nil, nil)
+	adminCtx := auth.WithUser(ctx, db.User{Role: roleAdmin})
+
+	_, err = svc.UpgradeContainer(adminCtx, connect.NewRequest(&v1.UpgradeContainerRequest{Id: oldID}))
+	if err == nil || !strings.Contains(err.Error(), "upgrade rolled back: failed to update container record in DB") {
+		t.Fatalf("expected a rolled back database failure, got: %v", err)
+	}
+
+	mu.Lock()
+	got := strings.Join(calls, ",")
+	mu.Unlock()
+	order := []string{
+		"create",
+		"POST /containers/" + newID + "/start",
+		"DELETE /containers/" + newID,
+		"rename-old:" + name,
+		"POST /containers/" + oldID + "/start",
+	}
+	if !strings.Contains(got, strings.Join(order, ",")) {
+		t.Errorf("unexpected call order: %s", got)
+	}
+	if strings.Contains(got, "DELETE /containers/"+oldID) {
+		t.Errorf("old container must not be removed, calls: %s", got)
+	}
+
+	rec, err := queries.GetContainer(ctx, oldID)
+	if err != nil {
+		t.Fatalf("old DB row must remain: %v", err)
+	}
+	at, ok := rec.LastCheckedAt.(time.Time)
+	if rec.Name != name || rec.ImageID != testOldImageID || rec.State != stateRunning ||
+		rec.AutoUpdate != 1 || rec.UpdateAvailable != 1 || rec.LatestImageDigest != digest ||
+		!ok || !at.Equal(checkedAt) {
+		t.Errorf("old DB row changed: %+v", rec)
+	}
+	// The transaction is atomic: the monitor's row, deleted inside it, is back.
+	// In production its destroy event removes it.
+	if _, err := queries.GetContainer(ctx, newID); err != nil {
+		t.Errorf("monitor row must survive the failed transaction: %v", err)
+	}
+
+	for _, want := range []string{
+		`msg="Container upgrade failed: update container record in DB failed"`,
+		`msg="Upgrade rollback: removed new container"`,
+		`msg="Upgrade rollback: restored old container name"`,
+		`msg="Upgrade rollback: restarted old container"`,
+		`level=WARN msg="Container upgrade rolled back`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("missing log line %s in:\n%s", want, logs.String())
+		}
 	}
 }
 

@@ -22,10 +22,6 @@ type recordSwap struct {
 	labels *string
 }
 
-type txBeginner interface {
-	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
-}
-
 // swapContainerRecord moves the old container's record to the new container ID
 // in one transaction, keeping the settings owned by the user and the scheduler
 // (auto_update, latest_image_digest, last_checked_at, created_at).
@@ -35,11 +31,7 @@ type txBeginner interface {
 // old row is gone, the record is written from the existing snapshot taken
 // before the upgrade.
 func (s *Service) swapContainerRecord(ctx context.Context, existing db.Container, swap recordSwap) error {
-	beginner, ok := s.db.(txBeginner)
-	if !ok {
-		return errors.New("database handle does not support transactions")
-	}
-	tx, err := beginner.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}

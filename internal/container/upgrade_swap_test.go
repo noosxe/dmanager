@@ -34,7 +34,7 @@ const (
 func monitorUpsert(t *testing.T, queries *db.Queries, id, name, state string) {
 	t.Helper()
 	if err := queries.UpsertContainerFromEvent(context.Background(), db.UpsertContainerFromEventParams{
-		ID: id, Name: name, Image: testImageNginx, ImageID: "sha256:new", State: state, Labels: raceNewLabels,
+		ID: id, Name: name, Image: testImageNginx, ImageID: testNewImageID, State: state, Labels: raceNewLabels,
 	}); err != nil {
 		t.Errorf("monitor upsert %s: %v", id, err)
 	}
@@ -150,7 +150,7 @@ func TestUpgradeContainerRecordSwap(t *testing.T) {
 					t.Fatalf("%s: expected exactly one row, got %+v", stage, rows)
 				}
 				got := rows[0]
-				if got.ID != raceNewID || got.Name != raceName || got.ImageID != "sha256:new" || got.State != stateRunning {
+				if got.ID != raceNewID || got.Name != raceName || got.ImageID != testNewImageID || got.State != stateRunning {
 					t.Errorf("%s: unexpected container facts: %+v", stage, got)
 				}
 				if got.AutoUpdate != 1 || got.UpdateAvailable != 0 || got.LatestImageDigest != raceDigest {
