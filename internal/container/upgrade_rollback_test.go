@@ -1,6 +1,7 @@
 package container
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -25,9 +26,11 @@ const testOldImageID = "sha256:old"
 // TestUpgradeContainerStartFailureRestoresOld verifies the old container is
 // kept (renamed aside) until the replacement runs, and that a failed start
 // removes the half-made replacement and restores the original name and run
-// state, leaving the DB row on the original container.
+// state, leaving the DB row on the original container. The rollback is logged
+// step by step and the returned error says how it ended.
 func TestUpgradeContainerStartFailureRestoresOld(t *testing.T) {
 	dbConn, queries := newTestDB(t)
+	var logs bytes.Buffer
 
 	const (
 		oldID    = "old-container-123"
@@ -96,12 +99,26 @@ func TestUpgradeContainerStartFailureRestoresOld(t *testing.T) {
 	if err != nil {
 		t.Fatalf("docker client: %v", err)
 	}
-	svc := NewService(dbConn, NewBroker(), dockerClient, slog.Default(), nil, nil)
+	svc := NewService(dbConn, NewBroker(), dockerClient, slog.New(slog.NewTextHandler(&logs, nil)), nil, nil)
 	adminCtx := auth.WithUser(context.Background(), db.User{Role: roleAdmin})
 
 	_, err = svc.UpgradeContainer(adminCtx, connect.NewRequest(&v1.UpgradeContainerRequest{Id: oldID}))
 	if err == nil {
 		t.Fatal("expected upgrade to fail when the new container cannot start")
+	}
+	if !strings.Contains(err.Error(), "upgrade rolled back: failed to start upgraded container") {
+		t.Errorf("error must say the upgrade was rolled back, got: %v", err)
+	}
+	for _, want := range []string{
+		`level=WARN msg="Rolling back container upgrade"`,
+		`level=INFO msg="Upgrade rollback: removed new container"`,
+		`level=INFO msg="Upgrade rollback: restored old container name"`,
+		`level=INFO msg="Upgrade rollback: restarted old container"`,
+		`level=WARN msg="Container upgrade rolled back`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("missing log line %s in:\n%s", want, logs.String())
+		}
 	}
 
 	mu.Lock()
@@ -130,6 +147,58 @@ func TestUpgradeContainerStartFailureRestoresOld(t *testing.T) {
 	}
 	if _, err := queries.GetContainer(context.Background(), newID); err != sql.ErrNoRows {
 		t.Errorf("new container must not be recorded, got: %v", err)
+	}
+}
+
+// TestUpgradeContainerIncompleteRollbackIsReported verifies a rollback that
+// cannot restore the old container is not reported as a successful one.
+func TestUpgradeContainerIncompleteRollbackIsReported(t *testing.T) {
+	dbConn, queries := newTestDB(t)
+
+	const (
+		oldID = "old-container-123"
+		name  = "upgrade-incomplete-rollback-test"
+	)
+	if err := queries.SaveContainer(context.Background(), db.SaveContainerParams{
+		ID: oldID, Name: name, Image: testImageNginx, ImageID: testOldImageID,
+		State: stateRunning, UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := r.URL.Path
+		switch {
+		case strings.HasSuffix(p, "/_ping"):
+			w.Header().Set("API-Version", "1.45")
+			_, _ = w.Write([]byte("OK"))
+		case r.Method == http.MethodGet && strings.HasSuffix(p, "/containers/"+oldID+"/json"):
+			_, _ = fmt.Fprintf(w, `{"Id":"%s","Name":"/%s","Image":"sha256:old","Config":{"Image":"%s"},"State":{"Status":"running","Running":true},"HostConfig":{}}`, oldID, name, testImageNginx)
+		case strings.HasSuffix(p, "/images/create"):
+			_, _ = w.Write([]byte(`{"status":"pulling..."}`))
+		case strings.HasSuffix(p, "/images/"+testImageNginx+"/json"):
+			_, _ = w.Write([]byte(`{"Id":"sha256:new"}`))
+		case strings.HasSuffix(p, "/containers/create"),
+			strings.HasSuffix(p, "/containers/"+oldID+"/start"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"boom"}`))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+
+	dockerClient, err := client.New(client.WithHost(server.URL), client.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatalf("docker client: %v", err)
+	}
+	svc := NewService(dbConn, NewBroker(), dockerClient, slog.Default(), nil, nil)
+	adminCtx := auth.WithUser(context.Background(), db.User{Role: roleAdmin})
+
+	_, err = svc.UpgradeContainer(adminCtx, connect.NewRequest(&v1.UpgradeContainerRequest{Id: oldID}))
+	if err == nil || !strings.Contains(err.Error(), "could not be fully rolled back") {
+		t.Fatalf("expected an incomplete rollback to be reported, got: %v", err)
 	}
 }
 
