@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"time"
@@ -26,7 +27,7 @@ const (
 // Service implements the dmanagerv1connect.ContainerServiceHandler interface.
 type Service struct {
 	dmanagerv1connect.UnimplementedContainerServiceHandler
-	db           db.DBTX
+	db           *sql.DB
 	broker       *Broker
 	dockerClient *client.Client
 	logger       *slog.Logger
@@ -64,7 +65,7 @@ func externallyManagedError(name, by string) error {
 }
 
 // NewService creates a new Container service.
-func NewService(dbConn db.DBTX, broker *Broker, dockerClient *client.Client, logger *slog.Logger, registries []config.Registry, auditor audit.Auditor) *Service {
+func NewService(dbConn *sql.DB, broker *Broker, dockerClient *client.Client, logger *slog.Logger, registries []config.Registry, auditor audit.Auditor) *Service {
 	return &Service{
 		db:           dbConn,
 		broker:       broker,
