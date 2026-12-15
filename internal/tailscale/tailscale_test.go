@@ -61,7 +61,7 @@ func TestNewConfiguresServer(t *testing.T) {
 }
 
 func TestNewIgnoresTsnetCredentialEnv(t *testing.T) {
-	names := []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN"}
+	names := []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TSNET_FORCE_LOGIN"}
 	for _, name := range names {
 		t.Setenv(name, "from-env")
 	}
@@ -75,6 +75,32 @@ func TestNewIgnoresTsnetCredentialEnv(t *testing.T) {
 		if v := os.Getenv(name); v != "" {
 			t.Errorf("%s should be cleared for tsnet, still set", name)
 		}
+	}
+}
+
+func TestNeedsLoginError(t *testing.T) {
+	up := errors.New("up cancelled")
+	tests := []struct {
+		name      string
+		err       error
+		saw, done bool
+		wantErr   bool
+	}{
+		{"no up error", nil, true, false, false},
+		{"login not requested", up, false, false, false},
+		{"caller context ended", up, true, true, false},
+		{"login requested", up, true, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := needsLoginError(tt.err, tt.saw, tt.done, "/state")
+			if (got != nil) != tt.wantErr {
+				t.Fatalf("got %v, wantErr %v", got, tt.wantErr)
+			}
+			if got != nil && (!IsTerminal(got) || !strings.Contains(got.Error(), "/state") || !strings.Contains(got.Error(), "tailscale.auth_key")) {
+				t.Errorf("want terminal error naming the dir and the key, got %v", got)
+			}
+		})
 	}
 }
 

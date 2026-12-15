@@ -74,7 +74,7 @@ Environment mapping follows the existing pattern in `internal/config/config.go`:
   `TAILSCALE_STATE_DIR`) are handled in the manual post-processing step (same mechanism as
   `DMANAGER_REGISTRIES_*`), applied only when the prefixed variable did not set the key — so
   `DMANAGER_TAILSCALE_*` > `TAILSCALE_*` > YAML > defaults.
-- tsnet falls back to the `TS_AUTHKEY` / `TS_AUTH_KEY` environment variables (and `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`, `TS_CONTROL_URL`, `TSNET_FORCE_LOGIN`) when the matching field is empty. dmanager removes these variables from its process environment before building the node, so only `tailscale.auth_key` can supply a credential (see §9 Q10).
+- tsnet falls back to the `TS_AUTHKEY` / `TS_AUTH_KEY` environment variables (and `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`, `TSNET_FORCE_LOGIN`) when the matching field is empty. dmanager removes these variables from its process environment before building the node, so only `tailscale.auth_key` can supply a credential (see §9 Q10).
 
 ### 2.3. Struct & validation
 

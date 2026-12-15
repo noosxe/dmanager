@@ -93,11 +93,13 @@ func New(cfg config.TailscaleConfig, logger *slog.Logger) *Node {
 // TSNET_FORCE_LOGIN, always). They are removed from the process environment
 // in New; that is process-wide and happens once at startup, before the
 // goroutines that could read them exist.
-var ignoredTsnetEnv = []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN"}
+var ignoredTsnetEnv = []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TSNET_FORCE_LOGIN"}
 
 var urlPattern = regexp.MustCompile(`https?://\S+`)
 
-// redactURLs hides every URL in a tsnet log line. tsnet prints the interactive
+// redactURLs hides every URL in a tsnet log line. tsnet's own log buffer in
+// the (0700) state directory (tailscaled.log*.txt) and its log upload still
+// hold the unredacted URL; neither is readable through dmanager. tsnet prints the interactive
 // login URL of a node that needs to log in; the logs are readable by viewers,
 // and anyone holding that URL could log the node into their own tailnet.
 func redactURLs(msg string) string {
@@ -171,12 +173,15 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 
 	status, err := n.srv.Up(upCtx)
-	if err != nil && needsLogin.Load() && ctx.Err() == nil {
-		err = &terminalError{err: fmt.Errorf("tailscale node state in %s is no longer valid (the node was removed, its key expired or the state is damaged) and no auth key is set; set tailscale.auth_key to register again", n.srv.Dir)}
+	if terr := needsLoginError(err, needsLogin.Load(), ctx.Err() != nil, n.srv.Dir); terr != nil {
+		// Stop tsnet so it does not keep an interactive login pending at the
+		// control server. Close is idempotent, so the deferred Close in the
+		// serve command is harmless.
+		_ = n.Close()
 		n.mu.Lock()
-		n.startErr = err
+		n.startErr = terr
 		n.mu.Unlock()
-		return err
+		return terr
 	}
 	if err != nil {
 		err = classifyUpError(fmt.Errorf("tailscale node failed to connect: %w", err))
@@ -204,6 +209,16 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 	n.logger.Info("tailscale node online", attrs...)
 	return nil
+}
+
+// needsLoginError converts a failed Up into the terminal "no longer valid"
+// error when the watcher saw the backend ask for a login and the caller's own
+// context is still alive. It returns nil otherwise.
+func needsLoginError(upErr error, sawNeedsLogin, callerDone bool, dir string) error {
+	if upErr == nil || !sawNeedsLogin || callerDone {
+		return nil
+	}
+	return &terminalError{err: fmt.Errorf("tailscale node state in %s is no longer valid (the node was removed, its key expired or the state is damaged) and no auth key is set; set tailscale.auth_key to register again", dir)}
 }
 
 // needsLoginPoll (a variable for tests) is how often watchNeedsLogin probes the backend state.
