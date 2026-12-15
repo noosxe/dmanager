@@ -74,7 +74,7 @@ Environment mapping follows the existing pattern in `internal/config/config.go`:
   `TAILSCALE_STATE_DIR`) are handled in the manual post-processing step (same mechanism as
   `DMANAGER_REGISTRIES_*`), applied only when the prefixed variable did not set the key — so
   `DMANAGER_TAILSCALE_*` > `TAILSCALE_*` > YAML > defaults.
-- tsnet falls back to the `TS_AUTHKEY` / `TS_AUTH_KEY` environment variables (and `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`) when the matching field is empty. dmanager removes these variables from its process environment before building the node, so only `tailscale.auth_key` can supply a credential (see §9 Q10).
+- tsnet falls back to the `TS_AUTHKEY` / `TS_AUTH_KEY` environment variables (and `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`, `TS_CONTROL_URL`, `TSNET_FORCE_LOGIN`) when the matching field is empty. dmanager removes these variables from its process environment before building the node, so only `tailscale.auth_key` can supply a credential (see §9 Q10).
 
 ### 2.3. Struct & validation
 
@@ -252,6 +252,7 @@ Additions for `docs/security.md` when implemented:
 - **Key lifecycle.** Auth keys are only consumed on first registration. Once state exists in
   `state_dir`, restarts authenticate from persisted state and the key is ignored — an expired key plus
   existing state still boots. Operators may empty the key (or its file) and revoke it after the first successful start: with `tailscaled.state` present an empty key passes config validation. State-dir loss re-triggers registration and then needs a fresh key; startup fails with a message naming the state directory otherwise.
+  Existing state does not prove the node is still registered: if the node is removed from the tailnet, its node key expires, or the state is damaged, the backend asks for a login. Without an auth key `Start` treats that as terminal (`tailscale node state in <dir> is no longer valid … set tailscale.auth_key`), so the process exits in tailnet-only mode. tsnet's interactive login URL is redacted from the logs, which viewers can read. Use tagged keys or disable key expiry for the node.
 - **Funnel.** Explicitly not wired. No code path can expose the listener to the public internet.
 - **Supply chain.** Adds `tailscale.com` (BSD-3-Clause) as a direct dependency — a large module.
   Expected impact: binary size +~15–25 MB, idle RSS +~20–40 MB when enabled; disabled deployments still pay

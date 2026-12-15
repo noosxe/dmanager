@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -73,10 +74,10 @@ func New(cfg config.TailscaleConfig, logger *slog.Logger) *Node {
 	// changes); Logf is the verbose backend debug stream. Neither ever
 	// receives the auth key itself.
 	srv.UserLogf = func(format string, args ...any) {
-		logger.Info(fmt.Sprintf(format, args...))
+		logger.Info(redactURLs(fmt.Sprintf(format, args...)))
 	}
 	srv.Logf = func(format string, args ...any) {
-		logger.Debug(fmt.Sprintf(format, args...))
+		logger.Debug(redactURLs(fmt.Sprintf(format, args...)))
 	}
 	return &Node{
 		srv:          srv,
@@ -88,8 +89,20 @@ func New(cfg config.TailscaleConfig, logger *slog.Logger) *Node {
 }
 
 // ignoredTsnetEnv lists the environment variables tsnet reads as credentials
-// when the corresponding Server field is empty.
-var ignoredTsnetEnv = []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"}
+// or login behaviour when the corresponding Server field is empty (or, for
+// TSNET_FORCE_LOGIN, always). They are removed from the process environment
+// in New; that is process-wide and happens once at startup, before the
+// goroutines that could read them exist.
+var ignoredTsnetEnv = []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN"}
+
+var urlPattern = regexp.MustCompile(`https?://\S+`)
+
+// redactURLs hides every URL in a tsnet log line. tsnet prints the interactive
+// login URL of a node that needs to log in; the logs are readable by viewers,
+// and anyone holding that URL could log the node into their own tailnet.
+func redactURLs(msg string) string {
+	return urlPattern.ReplaceAllString(msg, "<url redacted>")
+}
 
 // httpsModeRequirement prefixes the HTTPS-mode failures so the log states the
 // consequence: no tailnet listener is started and HTTP is not a fallback.
@@ -150,7 +163,21 @@ func (n *Node) Start(ctx context.Context) error {
 	// may have been initialized and require an explicit shutdown.
 	n.started.Store(true)
 
-	status, err := n.srv.Up(ctx)
+	upCtx, cancelUp := context.WithCancel(ctx)
+	defer cancelUp()
+	var needsLogin atomic.Bool
+	if n.srv.AuthKey == "" {
+		go n.watchNeedsLogin(upCtx, &needsLogin, cancelUp)
+	}
+
+	status, err := n.srv.Up(upCtx)
+	if err != nil && needsLogin.Load() && ctx.Err() == nil {
+		err = &terminalError{err: fmt.Errorf("tailscale node state in %s is no longer valid (the node was removed, its key expired or the state is damaged) and no auth key is set; set tailscale.auth_key to register again", n.srv.Dir)}
+		n.mu.Lock()
+		n.startErr = err
+		n.mu.Unlock()
+		return err
+	}
 	if err != nil {
 		err = classifyUpError(fmt.Errorf("tailscale node failed to connect: %w", err))
 		n.mu.Lock()
@@ -177,6 +204,38 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 	n.logger.Info("tailscale node online", attrs...)
 	return nil
+}
+
+// needsLoginPoll (a variable for tests) is how often watchNeedsLogin probes the backend state.
+var needsLoginPoll = time.Second
+
+// watchNeedsLogin runs while the node comes up without an auth key. The
+// backend then asks for an interactive login, which dmanager never offers:
+// two consecutive NeedsLogin observations set flag and call cancel, which ends
+// the Up call so Start can fail with a clear, terminal error.
+func (n *Node) watchNeedsLogin(ctx context.Context, flag *atomic.Bool, cancel context.CancelFunc) {
+	seen := 0
+	t := time.NewTicker(needsLoginPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+		st, err := n.probeStatus(pctx)
+		pcancel()
+		if err != nil || st.BackendState != "NeedsLogin" {
+			seen = 0
+			continue
+		}
+		if seen++; seen >= 2 {
+			flag.Store(true)
+			cancel()
+			return
+		}
+	}
 }
 
 // Node lifecycle states reported by Snapshot.

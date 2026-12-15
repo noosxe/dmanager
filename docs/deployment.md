@@ -87,10 +87,20 @@ TAILSCALE_HTTPS_ENABLED=true
 
 Operational notes:
 
-- **Auth key lifecycle:** the key is consumed only on first registration. Once node state exists
-  in `state_dir`, restarts authenticate from persisted state — the env var may be removed after a
-  successful first start, or the key (value or `_file`) emptied and revoked in the Tailscale admin console; an empty key only fails startup when `tailscaled.state` is missing from the state directory. The `TS_AUTHKEY` environment variable is never used. Losing the state directory re-triggers registration and requires a
-  fresh key. An expired key plus existing state still boots.
+- **Auth key lifecycle:** the key is consumed only on first registration. Once node state
+  (`tailscaled.state`) exists in `state_dir`, restarts authenticate from persisted state, so the env
+  var may be removed after a successful first start, or the key (value or `_file`) emptied and
+  revoked in the Tailscale admin console. An empty key only fails startup when `tailscaled.state`
+  is missing from the state directory. Losing the state directory re-triggers registration and
+  requires a fresh key.
+- **Existing state does not prove the node is still registered.** If the node is later removed from
+  the tailnet, its node key expires, or the state file is damaged, an auth key is needed again.
+  With an empty key dmanager then stops at startup with an error saying so (and never prints a
+  login URL). Use a tagged key, or disable key expiry for the node in the admin console, to avoid
+  the expiry case.
+- **Environment:** tsnet's own `TS_*` credential variables (`TS_AUTHKEY`, `TS_AUTH_KEY`,
+  `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`), `TS_CONTROL_URL` and
+  `TSNET_FORCE_LOGIN` are ignored; only `tailscale.auth_key` supplies the key.
 - **Persistence:** keep `state_dir` on the same volume as the SQLite database (the default derives it
   from `server.db_path`, landing under `/var/lib/dmanager` in the standard Docker setup).
 - **Failure behavior:** if the node cannot start (invalid/expired key, control plane unreachable),
@@ -288,7 +298,8 @@ does not conflict with a key file.
 ### To the next release
 
 - With `tailscale.enabled: true`, an empty `tailscale.auth_key` (or an empty or newline-only `auth_key_file`) no longer fails startup when `tailscale.state_dir` already holds `tailscaled.state`. After the first registration the key can be removed and revoked. Without state the key is still required, and the error names the state directory that was checked.
-- tsnet's own `TS_AUTHKEY` environment variable is ignored; only `tailscale.auth_key` supplies the key.
+- If the node is later removed from the tailnet or its node key expires, an empty key can no longer start it: startup fails with an error saying an auth key is needed. Use a tagged key or disable key expiry for the node.
+- tsnet's own `TS_*` credential variables are ignored; only `tailscale.auth_key` supplies the key.
 
 ### To v0.11.0
 

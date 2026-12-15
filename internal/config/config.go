@@ -456,6 +456,9 @@ func Load(configPath string) (*Config, error) {
 		return nil, err
 	}
 
+	// A whitespace-only key counts as empty everywhere downstream.
+	cfg.Tailscale.AuthKey = strings.TrimSpace(cfg.Tailscale.AuthKey)
+
 	// Default the node state directory to a sibling of the SQLite database so
 	// container and bare-metal deployments persist it on the same volume.
 	if cfg.Tailscale.StateDir == "" {
