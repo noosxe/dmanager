@@ -41,8 +41,8 @@ This document details the procedure and requirements to deploy the `dmanager` ap
 | `webauthn.rp_id` | `DMANAGER_WEBAUTHN_RP_ID` | `""` | Relying Party ID for passkeys (domain without port). |
 | `webauthn.origins` | `DMANAGER_WEBAUTHN_ORIGINS` | `[]` | Allowed origins (scheme+host+port) authorized for passkeys. |
 | `webauthn.require_user_verification` | `DMANAGER_WEBAUTHN_REQUIRE_USER_VERIFICATION` | `preferred` | User verification policy: `preferred`, `required` or `discouraged`. `required` makes every passkey sign-in ask for a PIN or biometric; `preferred` lets the authenticator decide, so a PIN-less key can sign in with one touch. See [Security](security.md#25-webauthn--passkey-security-model). |
-| `tailscale.enabled` | `DMANAGER_TAILSCALE_ENABLED` / `TAILSCALE_ENABLED` | `false` | Switches the embedded tailnet node on; the only switch. Requires `tailscale.auth_key`. |
-| `tailscale.auth_key` | `DMANAGER_TAILSCALE_AUTHKEY` / `TAILSCALE_AUTHKEY` | `""` | Tailscale auth key. Required when `tailscale.enabled` is `true` (startup fails if empty); ignored when disabled. |
+| `tailscale.enabled` | `DMANAGER_TAILSCALE_ENABLED` / `TAILSCALE_ENABLED` | `false` | Switches the embedded tailnet node on; the only switch. Requires `tailscale.auth_key` unless the state directory already holds node state. |
+| `tailscale.auth_key` | `DMANAGER_TAILSCALE_AUTHKEY` / `TAILSCALE_AUTHKEY` | `""` | Tailscale auth key. Needed for the first registration: when `tailscale.enabled` is `true` and `tailscale.state_dir` has no `tailscaled.state`, an empty key fails startup. Optional once state exists. Ignored when disabled. |
 | `tailscale.auth_key_file` | `DMANAGER_TAILSCALE_AUTHKEY_FILE` / `TAILSCALE_AUTHKEY_FILE` | `""` | Read the auth key from this file instead (see [Secrets from files](#secrets-from-files)). |
 | `tailscale.hostname` | `DMANAGER_TAILSCALE_HOSTNAME` / `TAILSCALE_HOSTNAME` | `dmanager` | MagicDNS hostname on the tailnet. |
 | `tailscale.state_dir` | `DMANAGER_TAILSCALE_STATE_DIR` / `TAILSCALE_STATE_DIR` | `<dirname of server.db_path>/tailscale` | Persistent node state directory (created `0700`). |
@@ -89,7 +89,7 @@ Operational notes:
 
 - **Auth key lifecycle:** the key is consumed only on first registration. Once node state exists
   in `state_dir`, restarts authenticate from persisted state — the env var may be removed after a
-  successful first start. Losing the state directory re-triggers registration and requires a
+  successful first start, or the key (value or `_file`) emptied and revoked in the Tailscale admin console; an empty key only fails startup when `tailscaled.state` is missing from the state directory. The `TS_AUTHKEY` environment variable is never used. Losing the state directory re-triggers registration and requires a
   fresh key. An expired key plus existing state still boots.
 - **Persistence:** keep `state_dir` on the same volume as the SQLite database (the default derives it
   from `server.db_path`, landing under `/var/lib/dmanager` in the standard Docker setup).
@@ -284,6 +284,11 @@ does not conflict with a key file.
 ---
 
 ## Upgrading
+
+### To the next release
+
+- With `tailscale.enabled: true`, an empty `tailscale.auth_key` (or an empty or newline-only `auth_key_file`) no longer fails startup when `tailscale.state_dir` already holds `tailscaled.state`. After the first registration the key can be removed and revoked. Without state the key is still required, and the error names the state directory that was checked.
+- tsnet's own `TS_AUTHKEY` environment variable is ignored; only `tailscale.auth_key` supplies the key.
 
 ### To v0.11.0
 

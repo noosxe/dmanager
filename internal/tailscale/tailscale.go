@@ -54,9 +54,16 @@ type Node struct {
 }
 
 // New constructs an unstarted node from the resolved configuration. All
-// tsnet.Server fields (including AuthKey) are set explicitly so tsnet never
-// falls back to reading the TS_AUTHKEY environment variable implicitly.
+// tsnet.Server fields (including AuthKey) are set explicitly. tsnet falls back
+// to the TS_AUTHKEY and TS_AUTH_KEY environment variables (and to the
+// TS_CLIENT_*, TS_ID_TOKEN and TS_AUDIENCE credential variables) whenever the
+// matching field is empty, which happens now that an empty auth key is allowed
+// with existing node state. dmanager's own configuration is the only source of
+// credentials, so those variables are removed from the process environment.
 func New(cfg config.TailscaleConfig, logger *slog.Logger) *Node {
+	for _, name := range ignoredTsnetEnv {
+		_ = os.Unsetenv(name)
+	}
 	srv := &tsnet.Server{
 		AuthKey:  cfg.AuthKey,
 		Hostname: cfg.Hostname,
@@ -79,6 +86,10 @@ func New(cfg config.TailscaleConfig, logger *slog.Logger) *Node {
 		httpsEnabled: cfg.HTTPSEnabled,
 	}
 }
+
+// ignoredTsnetEnv lists the environment variables tsnet reads as credentials
+// when the corresponding Server field is empty.
+var ignoredTsnetEnv = []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"}
 
 // httpsModeRequirement prefixes the HTTPS-mode failures so the log states the
 // consequence: no tailnet listener is started and HTTP is not a fallback.
