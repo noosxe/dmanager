@@ -43,14 +43,14 @@ direct connections when possible).
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
 | `tailscale.enabled` | `TAILSCALE_ENABLED` | `false` | **Gate.** The only switch for the feature. When `false` there is no node and no listener, even if an auth key is set. |
-| `tailscale.auth_key` | `TAILSCALE_AUTHKEY` (see §9 Q1) | `""` | Tailscale auth key (`tskey-auth-…`). Required when `enabled` is `true`; startup fails otherwise. Ignored (one info log line, never the key) while disabled. |
+| `tailscale.auth_key` | `TAILSCALE_AUTHKEY` (see §9 Q1) | `""` | Tailscale auth key (`tskey-auth-…`). Needed only for the first registration: required when `enabled` is `true` and `state_dir` holds no `tailscaled.state`, optional once it does (see §7 key lifecycle). Ignored (one info log line, never the key) while disabled. |
 | `tailscale.hostname` | `TAILSCALE_HOSTNAME` | `"dmanager"` | MagicDNS hostname on the tailnet. |
 | `tailscale.state_dir` | `TAILSCALE_STATE_DIR` | `<dirname(db_path)>/tailscale` (see §9 Q9) | Directory for persistent node state (created `0700` if missing). |
 | `tailscale.port` | `TAILSCALE_PORT` | `80` (see §9 Q3) | Tailnet-side listen port in **HTTP mode only**. Ignored (and not validated) in HTTPS mode, which always uses 443. |
 | `tailscale.https_enabled` | `TAILSCALE_HTTPS_ENABLED` | `false` | Selects the protocol: `false` serves plain HTTP on `tailscale.port`; `true` serves HTTPS on 443 and **no** plain HTTP. |
 
 Gating rule: **the node starts iff `tailscale.enabled` is `true`.** `enabled: true` with an empty
-`auth_key` fails config validation at startup (`tailscale.enabled is true but tailscale.auth_key is empty`).
+`auth_key` (value, or an empty or newline-only `auth_key_file`) starts only when `state_dir` already contains `tailscaled.state`; otherwise startup fails (`tailscale.enabled is true but tailscale.auth_key is empty and no node state was found in tailscale.state_dir …`). An empty directory does not count as state.
 
 > **Upgrade note (breaking change).** Earlier versions enabled the node whenever an auth key was set.
 > A deployment that only sets `TAILSCALE_AUTHKEY` no longer joins the tailnet until `TAILSCALE_ENABLED=true`
@@ -74,8 +74,7 @@ Environment mapping follows the existing pattern in `internal/config/config.go`:
   `TAILSCALE_STATE_DIR`) are handled in the manual post-processing step (same mechanism as
   `DMANAGER_REGISTRIES_*`), applied only when the prefixed variable did not set the key — so
   `DMANAGER_TAILSCALE_*` > `TAILSCALE_*` > YAML > defaults.
-- The `AuthKey` field is set **explicitly** on the `tsnet.Server` so tsnet's implicit
-  `TS_AUTHKEY` env fallback never activates implicitly (see §9 Q10).
+- tsnet falls back to the `TS_AUTHKEY` / `TS_AUTH_KEY` environment variables (and `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`) when the matching field is empty. dmanager removes these variables from its process environment before building the node, so only `tailscale.auth_key` can supply a credential (see §9 Q10).
 
 ### 2.3. Struct & validation
 
@@ -94,7 +93,7 @@ type TailscaleConfig struct {
 `Config.Validate()` additions (only when `enabled` is `true` — the whole section is inert while disabled, same
 principle as SMTP):
 
-- `auth_key` must be non-empty.
+- `auth_key` must be non-empty unless `state_dir` already contains `tailscaled.state` (checked at config load, not in the pure validation).
 
 - `hostname` must match Tailscale hostname rules: lowercase letters, digits, and hyphens
   (`^[a-z0-9][a-z0-9-]*$`, no trailing hyphen, ≤63 chars).
@@ -252,8 +251,7 @@ Additions for `docs/security.md` when implemented:
   `dmanager-data` volume.
 - **Key lifecycle.** Auth keys are only consumed on first registration. Once state exists in
   `state_dir`, restarts authenticate from persisted state and the key is ignored — an expired key plus
-  existing state still boots. The deployment doc will call out that operators may remove the env var after
-  first successful start (and that state-dir loss re-triggers registration, requiring a fresh key).
+  existing state still boots. Operators may empty the key (or its file) and revoke it after the first successful start: with `tailscaled.state` present an empty key passes config validation. State-dir loss re-triggers registration and then needs a fresh key; startup fails with a message naming the state directory otherwise.
 - **Funnel.** Explicitly not wired. No code path can expose the listener to the public internet.
 - **Supply chain.** Adds `tailscale.com` (BSD-3-Clause) as a direct dependency — a large module.
   Expected impact: binary size +~15–25 MB, idle RSS +~20–40 MB when enabled; disabled deployments still pay
@@ -335,7 +333,7 @@ All open questions from the initial draft have been resolved; recommendations ad
 | Q7 | Tailnet-only hardening | Defer; operators unpublish the Docker port if desired. |
 | Q8 | Node status visibility | Shipped as STORY-078: `GetTailscaleStatus` RPC (any role) + Administration-page card. |
 | Q9 | Default state dir | Derived from `db_path` dirname at config load time (`<dirname>/tailscale`). |
-| Q10 | `TS_AUTHKEY` alias | Not accepted; `AuthKey` set explicitly so tsnet never reads env implicitly. |
+| Q10 | `TS_AUTHKEY` alias | Not accepted; tsnet would read it when `AuthKey` is empty, so dmanager unsets `TS_AUTHKEY`, `TS_AUTH_KEY` and the other `TS_*` credential variables before creating the node. |
 | Q11 | Key-expiry warning UX | Shipped with STORY-078: expiry surfaces in the status response; the UI card warns within 7 days of expiry and once expired. |
 
 ---

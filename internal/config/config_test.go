@@ -716,23 +716,6 @@ func TestConfigTailscaleValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "enabled without auth key",
-			mutate: func(c *Config) {
-				c.Tailscale.Enabled = true
-				c.Tailscale.StateDir = testTailscaleStateDir
-			},
-			wantErr: true,
-		},
-		{
-			name: "enabled with blank auth key",
-			mutate: func(c *Config) {
-				c.Tailscale.Enabled = true
-				c.Tailscale.AuthKey = "   "
-				c.Tailscale.StateDir = testTailscaleStateDir
-			},
-			wantErr: true,
-		},
-		{
 			name: "disabled with auth key is inert even if otherwise invalid",
 			mutate: func(c *Config) {
 				c.Tailscale.AuthKey = validTailscaleAuthKey
@@ -780,15 +763,72 @@ func TestConfigTailscaleValidation(t *testing.T) {
 	}
 }
 
-func TestConfigTailscaleEnabledErrorMessage(t *testing.T) {
-	cfg, err := Load("")
-	if err != nil {
+func TestConfigTailscaleCheckAuthKey(t *testing.T) {
+	withState := func(t *testing.T) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "tailscaled.state"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	tests := []struct {
+		name    string
+		key     string
+		dir     func(t *testing.T) string
+		wantErr bool
+	}{
+		{"empty key with state", "", withState, false},
+		{"whitespace key with state", " \n", withState, false},
+		{"non-empty key without state", "tskey-auth-x", func(t *testing.T) string { return t.TempDir() }, false},
+		{"empty key, empty dir", "", func(t *testing.T) string { return t.TempDir() }, true},
+		{"empty key, missing dir", "", func(t *testing.T) string { return filepath.Join(t.TempDir(), "nope") }, true},
+		{"empty key, state is a directory", "", func(t *testing.T) string {
+			d := t.TempDir()
+			if err := os.Mkdir(filepath.Join(d, "tailscaled.state"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := tt.dir(t)
+			c := TailscaleConfig{AuthKey: tt.key, StateDir: dir}
+			err := c.CheckAuthKey()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("CheckAuthKey() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil && (!strings.Contains(err.Error(), "first registration") || !strings.Contains(err.Error(), dir)) {
+				t.Errorf("error should explain the first registration and name %q, got %v", dir, err)
+			}
+		})
+	}
+}
+
+func TestConfigTailscaleLoadEmptyKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "key")
+	if err := os.WriteFile(keyFile, []byte("\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Tailscale.Enabled = true
-	err = cfg.Validate()
-	if err == nil || !strings.Contains(err.Error(), "tailscale.enabled is true but tailscale.auth_key is empty") {
-		t.Errorf("expected enabled-without-key error, got %v", err)
+	stateDir := filepath.Join(dir, "ts")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAILSCALE_ENABLED", "true")
+	t.Setenv("TAILSCALE_AUTHKEY_FILE", keyFile)
+	t.Setenv("TAILSCALE_STATE_DIR", stateDir)
+
+	_, err := Load("")
+	if err == nil || !strings.Contains(err.Error(), "first registration") || !strings.Contains(err.Error(), stateDir) {
+		t.Fatalf("expected first-registration error naming the state dir without state, got %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(stateDir, "tailscaled.state"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(""); err != nil {
+		t.Fatalf("newline-only key file with existing state should load, got %v", err)
 	}
 }
 
@@ -814,6 +854,7 @@ func TestConfigTailscaleEnabledEnv(t *testing.T) {
 
 func TestConfigTailscaleEnabledWithoutKeyFailsLoad(t *testing.T) {
 	t.Setenv("TAILSCALE_ENABLED", "true")
+	t.Setenv("TAILSCALE_STATE_DIR", filepath.Join(t.TempDir(), "ts"))
 	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "tailscale.auth_key is empty") {
 		t.Errorf("expected startup failure for enabled without key, got %v", err)
 	}

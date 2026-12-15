@@ -154,7 +154,7 @@ webauthn:
 
 # Embedded Tailscale node (optional — off unless enabled is true; see docs/tailscale.md)
 # tailscale:
-#   enabled: false               # the only switch; true requires auth_key (startup fails otherwise)
+#   enabled: false               # the only switch; true requires auth_key on first start (no node state yet)
 #   auth_key: "tskey-auth-..."   # tagged, reusable key; only needed on first start
 #   hostname: "dmanager"         # node name in the tailnet
 #   port: 80                     # HTTP-mode tailnet port; ignored when https_enabled is true

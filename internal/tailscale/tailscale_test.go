@@ -57,6 +57,23 @@ func TestNewConfiguresServer(t *testing.T) {
 	}
 }
 
+func TestNewIgnoresTsnetCredentialEnv(t *testing.T) {
+	t.Setenv("TS_AUTHKEY", "tskey-auth-from-env")
+	t.Setenv("TS_AUTH_KEY", "tskey-auth-from-env")
+	t.Setenv("TS_CLIENT_SECRET", "secret")
+
+	node := New(config.TailscaleConfig{Hostname: testHostname, StateDir: t.TempDir(), Port: 8080}, testLogger())
+
+	if node.Server().AuthKey != "" {
+		t.Errorf("auth key should stay empty, got %q", node.Server().AuthKey)
+	}
+	for _, name := range ignoredTsnetEnv {
+		if v := os.Getenv(name); v != "" {
+			t.Errorf("%s should be cleared for tsnet, still set", name)
+		}
+	}
+}
+
 func TestStartRejectsUnusableStateDir(t *testing.T) {
 	// A path occupied by a regular file can never be MkdirAll'ed, so Start
 	// fails before touching the network.

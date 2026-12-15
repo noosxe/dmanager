@@ -199,9 +199,6 @@ func (c *Config) Validate() error {
 	// The tailscale section is inert unless explicitly enabled; an auth key
 	// alone never switches the feature on.
 	if c.Tailscale.Enabled {
-		if strings.TrimSpace(c.Tailscale.AuthKey) == "" {
-			return fmt.Errorf("tailscale.enabled is true but tailscale.auth_key is empty")
-		}
 		if err := c.Tailscale.Validate(filepath.Dir(c.Server.DBPath)); err != nil {
 			return err
 		}
@@ -237,6 +234,24 @@ func (c *SMTPConfig) Validate() error {
 		return fmt.Errorf("smtp.timeout_seconds must be between 1 and 120, got %d", c.TimeoutSeconds)
 	}
 	return nil
+}
+
+// tailscaleStateFile is the file tsnet keeps its node state in, inside the
+// state directory.
+const tailscaleStateFile = "tailscaled.state"
+
+// CheckAuthKey fails when the auth key is empty and the state directory holds
+// no node state. tsnet only uses the key for the first registration, so an
+// empty key is fine once tailscaled.state exists. It reads the disk, so it is
+// separate from Validate; only called when tailscale.enabled is true.
+func (c *TailscaleConfig) CheckAuthKey() error {
+	if strings.TrimSpace(c.AuthKey) != "" {
+		return nil
+	}
+	if fi, err := os.Stat(filepath.Join(c.StateDir, tailscaleStateFile)); err == nil && fi.Mode().IsRegular() {
+		return nil
+	}
+	return fmt.Errorf("tailscale.enabled is true but tailscale.auth_key is empty and no node state was found in tailscale.state_dir %q (no %s there): the auth key is needed for the first registration", c.StateDir, tailscaleStateFile)
 }
 
 // Validate checks the tailscale section itself; only called when tailscale.enabled
@@ -449,6 +464,12 @@ func Load(configPath string) (*Config, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	// The disk check lives here, not in Validate, so Validate stays pure.
+	if cfg.Tailscale.Enabled {
+		if err := cfg.Tailscale.CheckAuthKey(); err != nil {
+			return nil, fmt.Errorf("invalid configuration: %w", err)
+		}
 	}
 
 	// 4. Manually post-process DMANAGER_REGISTRIES_ environment variables
