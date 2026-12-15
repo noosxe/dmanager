@@ -295,7 +295,7 @@ does not conflict with a key file.
 
 ## Upgrading
 
-### To the next release
+### To v0.11.1
 
 - With `tailscale.enabled: true`, an empty `tailscale.auth_key` (or an empty or newline-only `auth_key_file`) no longer fails startup when `tailscale.state_dir` already holds `tailscaled.state`. After the first registration the key can be removed and revoked. Without state the key is still required, and the error names the state directory that was checked.
 - If the node is later removed from the tailnet or its node key expires, an empty key can no longer start it: startup fails with an error saying an auth key is needed. Use a tagged key or disable key expiry for the node.
