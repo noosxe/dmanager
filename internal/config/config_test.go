@@ -805,6 +805,23 @@ func TestConfigTailscaleCheckAuthKey(t *testing.T) {
 	}
 }
 
+func TestConfigTailscaleLoadTrimsWhitespaceKey(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stateDir, "tailscaled.state"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAILSCALE_ENABLED", "true")
+	t.Setenv("TAILSCALE_AUTHKEY", "   ")
+	t.Setenv("TAILSCALE_STATE_DIR", stateDir)
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tailscale.AuthKey != "" {
+		t.Errorf("whitespace key should be normalised to empty, got %q", cfg.Tailscale.AuthKey)
+	}
+}
+
 func TestConfigTailscaleLoadEmptyKeyFile(t *testing.T) {
 	dir := t.TempDir()
 	keyFile := filepath.Join(dir, "key")
@@ -824,11 +841,15 @@ func TestConfigTailscaleLoadEmptyKeyFile(t *testing.T) {
 		t.Fatalf("expected first-registration error naming the state dir without state, got %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(stateDir, "tailscaled.state"), []byte("{}"), 0o600); err != nil {
+	if err = os.WriteFile(filepath.Join(stateDir, "tailscaled.state"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(""); err != nil {
+	cfg, err := Load("")
+	if err != nil {
 		t.Fatalf("newline-only key file with existing state should load, got %v", err)
+	}
+	if cfg.Tailscale.AuthKey != "" {
+		t.Errorf("auth key should be empty, got %q", cfg.Tailscale.AuthKey)
 	}
 }
 
@@ -855,7 +876,7 @@ func TestConfigTailscaleEnabledEnv(t *testing.T) {
 func TestConfigTailscaleEnabledWithoutKeyFailsLoad(t *testing.T) {
 	t.Setenv("TAILSCALE_ENABLED", "true")
 	t.Setenv("TAILSCALE_STATE_DIR", filepath.Join(t.TempDir(), "ts"))
-	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "tailscale.auth_key is empty") {
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "first registration") {
 		t.Errorf("expected startup failure for enabled without key, got %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package tailscale
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -18,10 +19,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"dmanager/internal/config"
+	"tailscale.com/ipn/ipnstate"
 )
 
 const (
@@ -58,19 +61,85 @@ func TestNewConfiguresServer(t *testing.T) {
 }
 
 func TestNewIgnoresTsnetCredentialEnv(t *testing.T) {
-	t.Setenv("TS_AUTHKEY", "tskey-auth-from-env")
-	t.Setenv("TS_AUTH_KEY", "tskey-auth-from-env")
-	t.Setenv("TS_CLIENT_SECRET", "secret")
+	names := []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN"}
+	for _, name := range names {
+		t.Setenv(name, "from-env")
+	}
 
 	node := New(config.TailscaleConfig{Hostname: testHostname, StateDir: t.TempDir(), Port: 8080}, testLogger())
 
 	if node.Server().AuthKey != "" {
 		t.Errorf("auth key should stay empty, got %q", node.Server().AuthKey)
 	}
-	for _, name := range ignoredTsnetEnv {
+	for _, name := range names {
 		if v := os.Getenv(name); v != "" {
 			t.Errorf("%s should be cleared for tsnet, still set", name)
 		}
+	}
+}
+
+func TestRedactURLs(t *testing.T) {
+	got := redactURLs("To start this tsnet server, restart with TS_AUTHKEY set, or go to: https://login.example.com/a/abc123 now")
+	if strings.Contains(got, "login.example.com") || strings.Contains(got, "abc123") || !strings.Contains(got, "<url redacted>") {
+		t.Errorf("login URL not redacted: %q", got)
+	}
+}
+
+func TestLoginURLNeverReachesLogs(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	node := New(config.TailscaleConfig{Hostname: testHostname, StateDir: t.TempDir(), Port: 8080}, logger)
+	node.Server().UserLogf("go to: %s", "https://login.example.com/a/secret")
+	node.Server().Logf("go to: %s", "https://login.example.com/a/secret")
+	if strings.Contains(buf.String(), "secret") {
+		t.Errorf("login URL leaked into logs: %s", buf.String())
+	}
+}
+
+func TestWatchNeedsLoginFlagsAfterTwoObservations(t *testing.T) {
+	old := needsLoginPoll
+	needsLoginPoll = time.Millisecond
+	defer func() { needsLoginPoll = old }()
+
+	node := New(config.TailscaleConfig{Hostname: testHostname, StateDir: t.TempDir(), Port: 8080}, testLogger())
+	node.probeFn = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{BackendState: "NeedsLogin"}, nil
+	}
+	var flag atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelled := make(chan struct{})
+	go node.watchNeedsLogin(ctx, &flag, func() { close(cancelled) })
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not cancel on NeedsLogin")
+	}
+	if !flag.Load() {
+		t.Error("flag not set")
+	}
+}
+
+func TestWatchNeedsLoginIgnoresOtherStates(t *testing.T) {
+	old := needsLoginPoll
+	needsLoginPoll = time.Millisecond
+	defer func() { needsLoginPoll = old }()
+
+	node := New(config.TailscaleConfig{Hostname: testHostname, StateDir: t.TempDir(), Port: 8080}, testLogger())
+	var calls atomic.Int32
+	node.probeFn = func(context.Context) (*ipnstate.Status, error) {
+		// A single NeedsLogin between other states must not count.
+		if calls.Add(1)%2 == 0 {
+			return &ipnstate.Status{BackendState: "NeedsLogin"}, nil
+		}
+		return &ipnstate.Status{BackendState: "Starting"}, nil
+	}
+	var flag atomic.Bool
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	node.watchNeedsLogin(ctx, &flag, func() { t.Error("cancel must not be called") })
+	if flag.Load() {
+		t.Error("flag set on isolated NeedsLogin")
 	}
 }
 
