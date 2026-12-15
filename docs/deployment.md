@@ -99,8 +99,8 @@ Operational notes:
   login URL). Use a tagged key, or disable key expiry for the node in the admin console, to avoid
   the expiry case.
 - **Environment:** tsnet's own `TS_*` credential variables (`TS_AUTHKEY`, `TS_AUTH_KEY`,
-  `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`), `TS_CONTROL_URL` and
-  `TSNET_FORCE_LOGIN` are ignored; only `tailscale.auth_key` supplies the key.
+  `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN`, `TS_AUDIENCE`) and
+  `TSNET_FORCE_LOGIN` are ignored (`TS_CONTROL_URL` is left alone); only `tailscale.auth_key` supplies the key.
 - **Persistence:** keep `state_dir` on the same volume as the SQLite database (the default derives it
   from `server.db_path`, landing under `/var/lib/dmanager` in the standard Docker setup).
 - **Failure behavior:** if the node cannot start (invalid/expired key, control plane unreachable),
