@@ -127,6 +127,32 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 	newImageID := inspectNewImage.ID
 	s.logger.Info("Latest image pulled successfully", "container_name", existing.Name, "image", imageRef, "new_image_id", newImageID)
 
+	// The tag may resolve to the image the container already runs: the
+	// registry's index changed for another platform, or the reference is
+	// pinned. Recreating the container would only cause downtime.
+	if newImageID != "" && newImageID == inspect.Container.Image {
+		s.logger.Info("Container already runs the latest image: nothing to upgrade", "container_id", containerID, "container_name", existing.Name, "image", imageRef, "image_id", newImageID)
+		if clearErr := queries.UpdateContainerUpdateState(ctx, db.UpdateContainerUpdateStateParams{
+			ID:                containerID,
+			UpdateAvailable:   0,
+			LatestImageDigest: existing.LatestImageDigest,
+			LastCheckedAt:     time.Now(),
+		}); clearErr != nil {
+			s.logger.Error("Failed to clear the update flag of an up-to-date container", "container_id", containerID, "container_name", existing.Name, "error", clearErr)
+		} else if updated, getErr := queries.GetContainer(ctx, containerID); getErr == nil {
+			s.broker.Publish(&v1.StreamContainersResponse{
+				Action:      actionSave,
+				ContainerId: containerID,
+				Container:   s.mapRecord(updated),
+			})
+		}
+		return &v1.UpgradeContainerResponse{
+			Id:              containerID,
+			PreviousImageId: newImageID,
+			CurrentImageId:  newImageID,
+		}, nil
+	}
+
 	// 5. Stop the container if it's currently running
 	wasRunning := inspect.Container.State != nil && inspect.Container.State.Running
 	if wasRunning {
@@ -365,7 +391,11 @@ func (s *Service) auditUpgrade(ctx context.Context, source, actor, actorRole, co
 		}
 	} else {
 		e.Outcome = audit.OutcomeSuccess
-		e.Detail = fmt.Sprintf("upgraded %s → %s", shortDigest(resp.PreviousImageId), shortDigest(resp.CurrentImageId))
+		if resp.PreviousImageId == resp.CurrentImageId {
+			e.Detail = fmt.Sprintf("already up to date (%s)", shortDigest(resp.CurrentImageId))
+		} else {
+			e.Detail = fmt.Sprintf("upgraded %s → %s", shortDigest(resp.PreviousImageId), shortDigest(resp.CurrentImageId))
+		}
 	}
 	s.auditor.Record(ctx, e)
 }

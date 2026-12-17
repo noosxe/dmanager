@@ -19,6 +19,7 @@ import (
 	"dmanager/internal/config"
 	"dmanager/internal/db"
 	v1 "dmanager/internal/gen/proto/dmanager/v1"
+	dmregistry "dmanager/internal/registry"
 )
 
 const (
@@ -347,6 +348,10 @@ func (s *Service) checkContainerUpdatesInternal(ctx context.Context, containerID
 		}
 	}
 
+	if isPinnedRef(imageRef) {
+		return s.recordPinnedCheck(ctx, queries, existing)
+	}
+
 	s.logger.Info("Checking container updates", "container_id", containerID, "container_name", existing.Name, "image", imageRef)
 
 	// Resolve registry authentication
@@ -379,12 +384,26 @@ func (s *Service) checkContainerUpdatesInternal(ctx context.Context, containerID
 
 	// Inspect local image to get its RepoDigests for comparison
 	var repoDigests []string
-	if imgInspect, imgInspectErr := s.dockerClient.ImageInspect(ctx, localImageID); imgInspectErr == nil {
+	var localPlatform dmregistry.Platform
+	imgInspect, imgInspectErr := s.dockerClient.ImageInspect(ctx, localImageID)
+	if imgInspectErr == nil {
 		repoDigests = imgInspect.RepoDigests
+		localPlatform = dmregistry.Platform{OS: imgInspect.Os, Architecture: imgInspect.Architecture, Variant: imgInspect.Variant}
 	}
 
 	// Check if local image digest matches the remote digest
 	updateAvailable := isUpdateAvailable(repoDigests, remoteDigest)
+
+	// A multi-platform tag's digest is the digest of its index, which also
+	// changes when only other platforms or attestations changed. Before
+	// reporting an update, check whether this host's platform image is
+	// unchanged. Only a positive match clears the flag.
+	if updateAvailable && imgInspectErr == nil && dmregistry.IsIndexMediaType(distInspect.Descriptor.MediaType) && len(distInspect.Platforms) > 0 {
+		if s.platformUpToDate(ctx, imageRef, remoteDigest, localImageID, localPlatform) {
+			s.logger.Info("Registry index changed but the image for this platform is unchanged", "container_id", containerID, "container_name", existing.Name, "image", imageRef, "remote_digest", remoteDigest)
+			updateAvailable = false
+		}
+	}
 
 	var updateAvailableVal int64
 	if updateAvailable {
@@ -419,26 +438,60 @@ func (s *Service) checkContainerUpdatesInternal(ctx context.Context, containerID
 	return updateAvailable, remoteDigest, nil
 }
 
+// isPinnedRef reports whether the image reference is pinned to a digest
+// (name@sha256:...). Such a reference names exactly one image, so there is
+// never anything newer to find.
+func isPinnedRef(imageRef string) bool {
+	return strings.Contains(imageRef, "@")
+}
+
+// recordPinnedCheck stores the result of "checking" a digest-pinned
+// container: never an update, and no registry call. The stored latest digest
+// is kept as it was.
+func (s *Service) recordPinnedCheck(ctx context.Context, queries *db.Queries, existing db.Container) (bool, string, error) {
+	s.logger.Debug("Container image is pinned to a digest: skipping update check", "container_id", existing.ID, "container_name", existing.Name, "image", existing.Image)
+	if err := queries.UpdateContainerUpdateState(ctx, db.UpdateContainerUpdateStateParams{
+		ID:                existing.ID,
+		UpdateAvailable:   0,
+		LatestImageDigest: existing.LatestImageDigest,
+		LastCheckedAt:     time.Now(),
+	}); err != nil {
+		return false, "", fmt.Errorf("failed to update container state in DB: %w", err)
+	}
+	if updated, err := queries.GetContainer(ctx, existing.ID); err == nil {
+		s.broker.Publish(&v1.StreamContainersResponse{
+			Action:      actionSave,
+			ContainerId: existing.ID,
+			Container:   s.mapRecord(updated),
+		})
+	}
+	digest, _ := existing.LatestImageDigest.(string)
+	return false, digest, nil
+}
+
+// platformResolver maps an index digest to the manifest for one platform.
+type platformResolver interface {
+	Resolve(ctx context.Context, imageRef, indexDigest string, p dmregistry.Platform, creds *dmregistry.Credentials) (dmregistry.Resolution, error)
+}
+
+// platformUpToDate reports whether the registry's index lists, for the local
+// image's platform, exactly the image that is installed. It answers true only
+// on proof: the platform manifest's config digest (the image ID on Docker's
+// classic image store) or the manifest digest equals the local image ID. Any
+// failure, and any mismatch, answers false, which leaves the result of the
+// plain digest comparison in place.
+func (s *Service) platformUpToDate(ctx context.Context, imageRef, indexDigest, localImageID string, p dmregistry.Platform) bool {
+	res, err := s.platforms.Resolve(ctx, imageRef, indexDigest, p, s.registryCredentials(imageRef))
+	if err != nil {
+		s.logger.Debug("Platform-aware update check unavailable, using the index digest", "image", imageRef, "error", err)
+		return false
+	}
+	return localImageID != "" && (localImageID == res.ConfigDigest || localImageID == res.ManifestDigest)
+}
+
 // getRegistryAuth resolves base64-encoded registry credentials based on the image reference.
 func (s *Service) getRegistryAuth(imageRef string) (string, error) {
-	if len(s.registries) == 0 {
-		return "", nil
-	}
-
-	host := getRegistryHost(imageRef)
-
-	var matchedReg *config.Registry
-	for _, reg := range s.registries {
-		if reg.Host == "" {
-			continue
-		}
-		if hostMatches(host, reg.Host) {
-			r := reg // Pin loop variable
-			matchedReg = &r
-			break
-		}
-	}
-
+	matchedReg := s.matchRegistry(imageRef)
 	if matchedReg == nil {
 		return "", nil
 	}
@@ -456,6 +509,31 @@ func (s *Service) getRegistryAuth(imageRef string) (string, error) {
 	}
 
 	return base64.URLEncoding.EncodeToString(encodedJSON), nil
+}
+
+// matchRegistry returns the configured registry for the image reference, or nil.
+func (s *Service) matchRegistry(imageRef string) *config.Registry {
+	host := getRegistryHost(imageRef)
+	for _, reg := range s.registries {
+		if reg.Host == "" {
+			continue
+		}
+		if hostMatches(host, reg.Host) {
+			r := reg // Pin loop variable
+			return &r
+		}
+	}
+	return nil
+}
+
+// registryCredentials returns the configured credentials for the image's
+// registry, or nil when none are configured.
+func (s *Service) registryCredentials(imageRef string) *dmregistry.Credentials {
+	reg := s.matchRegistry(imageRef)
+	if reg == nil || (reg.Username == "" && reg.Password == "") {
+		return nil
+	}
+	return &dmregistry.Credentials{Username: reg.Username, Password: reg.Password}
 }
 
 func getRegistryHost(imageRef string) string {

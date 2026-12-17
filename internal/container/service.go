@@ -17,6 +17,7 @@ import (
 	"dmanager/internal/gen/proto/dmanager/v1/dmanagerv1connect"
 	"dmanager/internal/managed"
 	"dmanager/internal/notification"
+	dmregistry "dmanager/internal/registry"
 )
 
 const (
@@ -34,6 +35,10 @@ type Service struct {
 	registries   []config.Registry
 	notifier     *notification.Dispatcher
 	auditor      audit.Auditor // nil disables audit recording
+
+	// platforms resolves a multi-platform tag to this host's platform image
+	// (see platformUpToDate). Replaced in tests.
+	platforms platformResolver
 
 	// external decides which containers are owned by another tool; they are
 	// never upgraded. notifyExternal re-enables update-available
@@ -74,6 +79,7 @@ func NewService(dbConn *sql.DB, broker *Broker, dockerClient *client.Client, log
 		registries:   registries,
 		notifier:     notification.NewDispatcher(dbConn, logger.With("module", "notification")),
 		auditor:      auditor,
+		platforms:    dmregistry.New(nil),
 	}
 }
 

@@ -68,6 +68,8 @@ func (s *Service) checkAllContainers(ctx context.Context) {
 				if upgradeErr != nil {
 					s.logger.Error("Scheduler: automated re-deployment failed", "container_name", record.Name, "container_id", record.ID, "error", upgradeErr)
 					s.notifier.SendGotify(ctx, "Auto-Update Failed", fmt.Sprintf("Automated container re-deployment for %s failed: %v", record.Name, upgradeErr), 8)
+				} else if resp != nil && resp.PreviousImageId == resp.CurrentImageId {
+					s.logger.Info("Scheduler: container already runs the latest image, nothing was re-deployed", "container_name", record.Name, "container_id", record.ID)
 				} else {
 					s.logger.Info("Scheduler: automated re-deployment succeeded", "container_name", record.Name, "container_id", record.ID)
 					s.notifier.SendGotify(ctx, "Auto-Update Succeeded", fmt.Sprintf("Automated container %s re-deployment succeeded. The container was successfully updated and restarted.", record.Name), 5)
