@@ -4,13 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useContainers } from "./useContainers";
 
-const { containerClient } = vi.hoisted(() => ({
-  containerClient: { listContainers: vi.fn(), streamContainers: vi.fn() },
+const { containerClient, toast } = vi.hoisted(() => ({
+  containerClient: {
+    listContainers: vi.fn(),
+    streamContainers: vi.fn(),
+    upgradeContainer: vi.fn(),
+  },
+  toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock("../client", () => ({ containerClient }));
 vi.mock("../context/ToastContext", () => ({
-  useToast: () => ({ info: vi.fn(), success: vi.fn(), error: vi.fn() }),
+  useToast: () => toast,
 }));
 
 const listResponse = (...names: string[]) => ({
@@ -268,5 +273,39 @@ describe("useContainers events", () => {
 
     expect(h.list()).toEqual(["A renamed running", "B new running"]);
     h.unmount();
+  });
+});
+
+describe("useContainers upgrade toast", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    containerClient.listContainers.mockResolvedValue(listResponse("a"));
+    containerClient.streamContainers.mockImplementation(endedStream);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  const upgrade = async (response: { previousImageId: string; currentImageId: string }) => {
+    containerClient.upgradeContainer.mockResolvedValue({ id: "id-a", ...response });
+    const { result, unmount } = renderHook(() => useContainers());
+    await tick(0);
+    await act(async () => {
+      await result.current.upgradeContainer("id-a");
+    });
+    unmount();
+  };
+
+  it("reports an upgrade that replaced the image", async () => {
+    await upgrade({ previousImageId: "sha256:old", currentImageId: "sha256:new" });
+    expect(toast.success).toHaveBeenCalledWith('Container "a" upgraded successfully.');
+  });
+
+  it("reports a no-op upgrade as already up to date", async () => {
+    await upgrade({ previousImageId: "sha256:same", currentImageId: "sha256:same" });
+    expect(toast.success).toHaveBeenCalledWith('Container "a" is already up to date.');
   });
 });

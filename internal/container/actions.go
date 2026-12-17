@@ -12,6 +12,7 @@ import (
 
 	connect "connectrpc.com/connect"
 	cerrdefs "github.com/containerd/errdefs"
+	imagetypes "github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/registry"
 	"github.com/moby/moby/client"
 
@@ -481,12 +482,49 @@ type platformResolver interface {
 // failure, and any mismatch, answers false, which leaves the result of the
 // plain digest comparison in place.
 func (s *Service) platformUpToDate(ctx context.Context, imageRef, indexDigest, localImageID string, p dmregistry.Platform) bool {
+	// One resolution makes up to four requests; bound the whole of it.
+	ctx, cancel := context.WithTimeout(ctx, platformCheckTimeout)
+	defer cancel()
+
 	res, err := s.platforms.Resolve(ctx, imageRef, indexDigest, p, s.registryCredentials(imageRef))
 	if err != nil {
 		s.logger.Debug("Platform-aware update check unavailable, using the index digest", "image", imageRef, "error", err)
 		return false
 	}
-	return localImageID != "" && (localImageID == res.ConfigDigest || localImageID == res.ManifestDigest)
+	if localImageID != "" && (localImageID == res.ConfigDigest || localImageID == res.ManifestDigest) {
+		return true
+	}
+	// With the containerd image store the image ID is not a config digest;
+	// compare the local platform manifest with the registry's instead.
+	local, ok := s.localPlatformManifest(ctx, localImageID, p)
+	return ok && local == res.ManifestDigest
+}
+
+// platformCheckTimeout bounds one platform-aware resolution.
+const platformCheckTimeout = 30 * time.Second
+
+// localPlatformManifest returns the digest of the image manifest a local image
+// holds for platform p. It answers only on a multi-platform (containerd) image
+// store, which reports the image's manifests; elsewhere, or when the image or
+// platform is not available locally, it reports false.
+func (s *Service) localPlatformManifest(ctx context.Context, image string, p dmregistry.Platform) (string, bool) {
+	if image == "" {
+		return "", false
+	}
+	res, err := s.dockerClient.ImageInspect(ctx, image, client.ImageInspectWithManifests(true))
+	if err != nil || res.Descriptor == nil {
+		return "", false
+	}
+	for _, m := range res.Manifests {
+		if m.Kind != imagetypes.ManifestKindImage || !m.Available || m.ImageData == nil {
+			continue
+		}
+		mp := dmregistry.Platform{OS: m.ImageData.Platform.OS, Architecture: m.ImageData.Platform.Architecture, Variant: m.ImageData.Platform.Variant}
+		if mp.Same(p) {
+			return m.ID, true
+		}
+	}
+	return "", false
 }
 
 // getRegistryAuth resolves base64-encoded registry credentials based on the image reference.
