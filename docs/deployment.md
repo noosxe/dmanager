@@ -295,6 +295,16 @@ does not conflict with a key file.
 
 ## Upgrading
 
+### To v0.11.2
+
+No config changes and no database migrations.
+
+- The update check compares the image for this host's platform. When the registry's multi-platform index changes but this platform's image does not, the container is no longer flagged as outdated, and auto-update no longer recreates it for nothing ([#417](https://github.com/noosxe/dmanager/issues/417)). If the registry cannot be queried, the check falls back to the previous comparison.
+- Containers pinned by digest (`name@sha256:...`) are no longer checked for updates or auto-updated.
+- An upgrade whose pull leaves the image unchanged no longer stops and recreates the container. The UI and the audit log show "already up to date", and no success notification is sent.
+- When an index changes, the check makes a few extra requests to the registry, cached in memory. Docker Hub counts manifest GETs as pulls, so they count toward its pull rate limit.
+- Registry credentials are sent only to the registry and to the auth realm that registry names.
+
 ### To v0.11.1
 
 - With `tailscale.enabled: true`, an empty `tailscale.auth_key` (or an empty or newline-only `auth_key_file`) no longer fails startup when `tailscale.state_dir` already holds `tailscaled.state`. After the first registration the key can be removed and revoked. Without state the key is still required, and the error names the state directory that was checked.
