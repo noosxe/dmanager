@@ -303,6 +303,7 @@ No config changes and no database migrations.
 - Containers pinned by digest (`name@sha256:...`) are no longer checked for updates or auto-updated.
 - An upgrade whose pull leaves the image unchanged no longer stops and recreates the container. The UI and the audit log show "already up to date", and no success notification is sent.
 - When an index changes, the check makes a few extra requests to the registry, cached in memory. Docker Hub counts manifest GETs as pulls, so they count toward its pull rate limit.
+- On the containerd image store, the per-platform check needs Docker API 1.48 or newer. On an older daemon the previous comparison is used, so a false "update available" can still appear there.
 - Registry credentials are sent only to the registry and to the auth realm that registry names.
 
 ### To v0.11.1
