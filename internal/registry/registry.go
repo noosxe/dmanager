@@ -77,6 +77,10 @@ func (p Platform) normalized() Platform {
 	return p
 }
 
+// Same reports whether two platforms are the same after normalisation
+// (case, and arm64 without a variant being v8).
+func (p Platform) Same(o Platform) bool { return p.normalized() == o.normalized() }
+
 // Resolution is the platform manifest an index entry points to.
 type Resolution struct {
 	// ManifestDigest is the digest of the platform's image manifest.
@@ -118,6 +122,11 @@ func New(httpClient *http.Client) *Client {
 		}
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
+		}
+		// Go keeps Authorization for subdomains of the original host;
+		// credentials and tokens stay with the host they were issued for.
+		if req.URL.Host != via[0].URL.Host {
+			req.Header.Del("Authorization")
 		}
 		return nil
 	}
@@ -260,7 +269,13 @@ func (f *fetcher) manifest(ctx context.Context, digest string) (*manifestDoc, er
 	}
 	if resp.StatusCode == http.StatusUnauthorized && f.auth == "" {
 		challenge := resp.Header.Get("Www-Authenticate")
+		answeredBy := resp.Request.URL.Host
 		_ = resp.Body.Close()
+		// A challenge from another host (the request was redirected) is not
+		// the registry's: never act on it.
+		if answeredBy != f.host {
+			return nil, errors.New("authentication challenge came from a host other than the registry")
+		}
 		auth, authErr := f.authorize(ctx, challenge)
 		if authErr != nil {
 			return nil, authErr

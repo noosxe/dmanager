@@ -85,6 +85,7 @@ func (f *fakeRegistry) ref() string     { return f.host + "/app:1" }
 const (
 	libRedis = "library/redis"
 	osLinux  = "linux"
+	archARM  = "arm"
 )
 
 const (
@@ -294,5 +295,100 @@ func TestParseChallenge(t *testing.T) {
 	scheme, p = parseChallenge(`Basic realm="x"`)
 	if scheme != "basic" || p["realm"] != "x" {
 		t.Errorf("%q %v", scheme, p)
+	}
+}
+
+// A redirect to another host must not turn that host's 401 challenge into a
+// credential request: the registry's username and password stay put.
+func TestResolveIgnoresChallengeFromRedirectTarget(t *testing.T) {
+	var evilHits, evilTokenHits atomic.Int32
+	evil := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			evilTokenHits.Add(1)
+			_, _ = w.Write([]byte(`{"token":"stolen"}`))
+			return
+		}
+		evilHits.Add(1)
+		w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="x"`, "https://"+r.Host))
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer evil.Close()
+
+	reg := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", evil.URL+r.URL.Path)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer reg.Close()
+
+	index := "sha256:" + strings.Repeat("cd", 32)
+	creds := &Credentials{Username: "u", Password: "secret-pass"}
+	_, err := New(reg.Client()).Resolve(context.Background(), strings.TrimPrefix(reg.URL, "https://")+"/app:1", index, Platform{OS: osLinux, Architecture: archARM64}, creds)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if evilHits.Load() == 0 {
+		t.Fatal("test setup: the redirect was not followed")
+	}
+	if evilTokenHits.Load() != 0 {
+		t.Error("credentials were sent to the realm named by the redirect target")
+	}
+}
+
+func TestResolveArmV7(t *testing.T) {
+	f := newFakeRegistry(t)
+	armManifest := f.add(fmt.Sprintf(`{"config":{"digest":%q}}`, cfgArm))
+	otherManifest := f.add(fmt.Sprintf(`{"config":{"digest":%q}}`, cfgAmd))
+	index := f.add(fmt.Sprintf(`{"mediaType":%q,"manifests":[
+		{"digest":%q,"platform":{"os":"linux","architecture":"arm","variant":"v6"}},
+		{"digest":%q,"platform":{"os":"linux","architecture":"arm","variant":"v7"}}]}`,
+		mediaTypeOCIIndex, otherManifest, armManifest))
+
+	got, err := f.client().Resolve(context.Background(), f.ref(), index, Platform{OS: osLinux, Architecture: archARM, Variant: "v7"}, nil)
+	if err != nil || got.ConfigDigest != cfgArm {
+		t.Errorf("%+v, %v", got, err)
+	}
+}
+
+func TestCacheIsFlushedAtCapacity(t *testing.T) {
+	f := newFakeRegistry(t)
+	index, _ := seedIndex(f, "v8")
+	c := f.client()
+	for i := range maxCacheEntries {
+		c.cache[cacheKey{host: "h", repo: "r", index: fmt.Sprint(i)}] = cacheEntry{}
+	}
+	if _, err := c.Resolve(context.Background(), f.ref(), index, Platform{OS: osLinux, Architecture: archARM64}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(c.cache); n != 1 {
+		t.Errorf("cache holds %d entries after a flush, want 1", n)
+	}
+}
+
+func TestResolveConcurrent(t *testing.T) {
+	f := newFakeRegistry(t)
+	f.bearer = true
+	index, _ := seedIndex(f, "v8")
+	c := f.client()
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := c.Resolve(context.Background(), f.ref(), index, Platform{OS: osLinux, Architecture: archARM64}, nil)
+			if err != nil || got.ConfigDigest != cfgArm {
+				t.Errorf("%+v, %v", got, err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestSamePlatform(t *testing.T) {
+	if !(Platform{OS: "Linux", Architecture: archARM64}).Same(Platform{OS: osLinux, Architecture: archARM64, Variant: "v8"}) {
+		t.Error("arm64 without a variant must equal arm64/v8")
+	}
+	if (Platform{OS: osLinux, Architecture: archARM, Variant: "v6"}).Same(Platform{OS: osLinux, Architecture: archARM, Variant: "v7"}) {
+		t.Error("arm/v6 must differ from arm/v7")
 	}
 }

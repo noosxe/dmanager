@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -19,12 +21,13 @@ import (
 )
 
 const (
-	platLocalID   = "sha256:aaaa-local-image-id"
-	platRemoteIdx = "sha256:index-new"
-	platOldIdx    = "sha256:index-old"
-	platMediaIdx  = "application/vnd.oci.image.index.v1+json"
-	platMediaMan  = "application/vnd.oci.image.manifest.v1+json"
-	platCtrID     = "platform-ctr"
+	platArmManifest = "sha256:arm-manifest"
+	platLocalID     = "sha256:aaaa-local-image-id"
+	platRemoteIdx   = "sha256:index-new"
+	platOldIdx      = "sha256:index-old"
+	platMediaIdx    = "application/vnd.oci.image.index.v1+json"
+	platMediaMan    = "application/vnd.oci.image.manifest.v1+json"
+	platCtrID       = "platform-ctr"
 )
 
 type fakeResolver struct {
@@ -51,6 +54,24 @@ type platEnv struct {
 	platforms   string
 	repoDigests string
 	pulledID    string // image ID the tag resolves to after a pull
+
+	// containerd image store: images report their manifests.
+	containerd     bool
+	localManifest  string
+	pulledManifest string
+	notifications  atomic.Int32
+	notified       []string
+	mu             sync.Mutex
+}
+
+func (e *platEnv) manifestsJSON(manifest string) string {
+	if !e.containerd {
+		return ""
+	}
+	return fmt.Sprintf(`,"Descriptor":{"digest":"sha256:index"},"Manifests":[
+		{"ID":"sha256:other","Kind":"image","Available":true,"ImageData":{"Platform":{"os":"linux","architecture":"amd64"}}},
+		{"ID":"sha256:att","Kind":"attestation","Available":true},
+		{"ID":%q,"Kind":"image","Available":true,"ImageData":{"Platform":{"os":"linux","architecture":"arm64","variant":"v8"}}}]`, manifest)
 }
 
 func newPlatEnv(t *testing.T, imageRef string, flagged, autoUpdate int64) *platEnv {
@@ -67,7 +88,7 @@ func newPlatEnv(t *testing.T, imageRef string, flagged, autoUpdate int64) *platE
 		p := r.URL.Path
 		switch {
 		case strings.HasSuffix(p, "/_ping"):
-			w.Header().Set("API-Version", "1.45")
+			w.Header().Set("API-Version", "1.50")
 			_, _ = w.Write([]byte("OK"))
 		case strings.Contains(p, "/distribution/"):
 			e.distCalls.Add(1)
@@ -75,9 +96,9 @@ func newPlatEnv(t *testing.T, imageRef string, flagged, autoUpdate int64) *platE
 		case r.Method == http.MethodGet && strings.HasSuffix(p, "/containers/"+platCtrID+"/json"):
 			_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/app","Image":%q,"Config":{"Image":%q},"State":{"Status":"running","Running":true},"HostConfig":{}}`, platCtrID, platLocalID, imageRef)
 		case r.Method == http.MethodGet && strings.HasSuffix(p, "/images/"+platLocalID+"/json"):
-			_, _ = fmt.Fprintf(w, `{"Id":%q,"RepoDigests":%s,"Os":"linux","Architecture":"arm64"}`, platLocalID, e.repoDigests)
+			_, _ = fmt.Fprintf(w, `{"Id":%q,"RepoDigests":%s,"Os":"linux","Architecture":"arm64"%s}`, platLocalID, e.repoDigests, e.manifestsJSON(e.localManifest))
 		case r.Method == http.MethodGet && strings.HasSuffix(p, "/json") && strings.Contains(p, "/images/"):
-			_, _ = fmt.Fprintf(w, `{"Id":%q}`, e.pulledID)
+			_, _ = fmt.Fprintf(w, `{"Id":%q,"Os":"linux","Architecture":"arm64"%s}`, e.pulledID, e.manifestsJSON(e.pulledManifest))
 		case r.Method == http.MethodPost && strings.HasSuffix(p, "/images/create"):
 			e.pulls.Add(1)
 			_, _ = w.Write([]byte(`{"status":"Status: Image is up to date"}`))
@@ -240,8 +261,27 @@ func TestSchedulerAutoUpdateNoOpForUnchangedImage(t *testing.T) {
 	e := newPlatEnv(t, "redis:8", 0, 1)
 	e.resolver.err = errors.New("registry unreachable")
 
+	gotify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		e.notifications.Add(1)
+		e.mu.Lock()
+		e.notified = append(e.notified, string(body))
+		e.mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer gotify.Close()
+	_ = e.q.UpdateSetting(context.Background(), db.UpdateSettingParams{Key: "gotify_url", Value: gotify.URL})
+	_ = e.q.UpdateSetting(context.Background(), db.UpdateSettingParams{Key: "gotify_token", Value: "tok"})
+
 	e.svc.checkAllContainers(context.Background())
 
+	e.mu.Lock()
+	for _, body := range e.notified {
+		if strings.Contains(body, "Auto-Update Succeeded") || strings.Contains(body, "Auto-Update Failed") {
+			t.Errorf("unexpected notification for a no-op upgrade: %s", body)
+		}
+	}
+	e.mu.Unlock()
 	if e.pulls.Load() != 1 {
 		t.Errorf("pulls = %d, want 1", e.pulls.Load())
 	}
@@ -267,5 +307,87 @@ func TestUpgradeWithChangedImageStillRecreates(t *testing.T) {
 	}
 	if e.mutating.Load() == 0 {
 		t.Error("a changed image must proceed to stop/rename/recreate")
+	}
+}
+
+func TestIsPinnedRef(t *testing.T) {
+	for ref, want := range map[string]bool{
+		"redis:8":           false,
+		"host:5000/img:tag": false,
+		"redis@sha256:" + strings.Repeat("a", 64):   true,
+		"redis:8@sha256:" + strings.Repeat("a", 64): true,
+	} {
+		if got := isPinnedRef(ref); got != want {
+			t.Errorf("isPinnedRef(%q) = %v, want %v", ref, got, want)
+		}
+	}
+}
+
+// A pinned container's manual upgrade pulls the same digest and is a no-op.
+func TestUpgradePinnedRefIsNoOp(t *testing.T) {
+	e := newPlatEnv(t, "redis:8@sha256:"+strings.Repeat("ab", 32), 0, 0)
+
+	resp, err := e.svc.upgradeContainerInternal(context.Background(), platCtrID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.PreviousImageId != resp.CurrentImageId {
+		t.Errorf("unexpected response %+v", resp)
+	}
+	if n := e.mutating.Load(); n != 0 {
+		t.Errorf("%d container-changing calls", n)
+	}
+}
+
+// containerd image store: the image ID is not a config digest, so the local
+// platform manifest is compared with the registry's.
+func TestCheckContainerdPlatformManifestMatch(t *testing.T) {
+	e := newPlatEnv(t, "redis:8", 1, 0)
+	e.containerd = true
+	e.localManifest = platArmManifest
+	e.resolver.res = dmregistry.Resolution{ConfigDigest: "sha256:cfg", ManifestDigest: platArmManifest}
+
+	if e.check(t) || e.flag(t) != 0 {
+		t.Error("same platform manifest must not be an update")
+	}
+
+	e.resolver.res.ManifestDigest = "sha256:arm-manifest-new"
+	if !e.check(t) || e.flag(t) != 1 {
+		t.Error("a different platform manifest must be an update")
+	}
+}
+
+func TestUpgradeContainerdSamePlatformManifestIsNoOp(t *testing.T) {
+	e := newPlatEnv(t, "redis:8", 1, 0)
+	e.containerd = true
+	e.localManifest = platArmManifest
+	e.pulledManifest = platArmManifest
+	e.pulledID = "sha256:new-index" // the index changed, the image did not
+
+	resp, err := e.svc.upgradeContainerInternal(context.Background(), platCtrID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.PreviousImageId != platLocalID || resp.CurrentImageId != platLocalID {
+		t.Errorf("unexpected response %+v", resp)
+	}
+	if n := e.mutating.Load(); n != 0 {
+		t.Errorf("%d container-changing calls", n)
+	}
+	if e.flag(t) != 0 {
+		t.Error("flag not cleared")
+	}
+}
+
+func TestUpgradeContainerdChangedPlatformManifestRecreates(t *testing.T) {
+	e := newPlatEnv(t, "redis:8", 1, 0)
+	e.containerd = true
+	e.localManifest = platArmManifest
+	e.pulledManifest = "sha256:arm-manifest-new"
+	e.pulledID = "sha256:new-index"
+
+	_, _ = e.svc.upgradeContainerInternal(context.Background(), platCtrID)
+	if e.mutating.Load() == 0 {
+		t.Error("a changed platform manifest must proceed to recreate")
 	}
 }

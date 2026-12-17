@@ -18,6 +18,7 @@ import (
 	"dmanager/internal/db"
 	v1 "dmanager/internal/gen/proto/dmanager/v1"
 	"dmanager/internal/managed"
+	dmregistry "dmanager/internal/registry"
 )
 
 // UpgradeContainer pulls the latest image tag digest and recreates the container preserving its parameters.
@@ -130,8 +131,9 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 	// The tag may resolve to the image the container already runs: the
 	// registry's index changed for another platform, or the reference is
 	// pinned. Recreating the container would only cause downtime.
-	if newImageID != "" && newImageID == inspect.Container.Image {
-		s.logger.Info("Container already runs the latest image: nothing to upgrade", "container_id", containerID, "container_name", existing.Name, "image", imageRef, "image_id", newImageID)
+	runningImageID := inspect.Container.Image
+	if newImageID != "" && (newImageID == runningImageID || s.sameLocalPlatformImage(ctx, runningImageID, imageRef, inspectNewImage)) {
+		s.logger.Info("Container already runs the latest image: nothing to upgrade", "container_id", containerID, "container_name", existing.Name, "image", imageRef, "image_id", runningImageID)
 		if clearErr := queries.UpdateContainerUpdateState(ctx, db.UpdateContainerUpdateStateParams{
 			ID:                containerID,
 			UpdateAvailable:   0,
@@ -148,8 +150,8 @@ func (s *Service) upgradeContainerInternal(ctx context.Context, containerID stri
 		}
 		return &v1.UpgradeContainerResponse{
 			Id:              containerID,
-			PreviousImageId: newImageID,
-			CurrentImageId:  newImageID,
+			PreviousImageId: runningImageID,
+			CurrentImageId:  runningImageID,
 		}, nil
 	}
 
@@ -407,4 +409,21 @@ func shortDigest(id string) string {
 		return id[:len(prefix)+12] + "…"
 	}
 	return id
+}
+
+// sameLocalPlatformImage reports whether the freshly pulled image and the
+// running container's image hold the same manifest for the pulled image's
+// platform. Image IDs differ in that case only on the containerd image store,
+// where the ID is the digest of the whole index.
+func (s *Service) sameLocalPlatformImage(ctx context.Context, runningImageID, pulledRef string, pulled client.ImageInspectResult) bool {
+	if pulled.Descriptor == nil || runningImageID == "" {
+		return false
+	}
+	p := dmregistry.Platform{OS: pulled.Os, Architecture: pulled.Architecture, Variant: pulled.Variant}
+	running, ok := s.localPlatformManifest(ctx, runningImageID, p)
+	if !ok {
+		return false
+	}
+	current, ok := s.localPlatformManifest(ctx, pulledRef, p)
+	return ok && current == running
 }

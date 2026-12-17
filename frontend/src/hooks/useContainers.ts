@@ -158,8 +158,13 @@ export function useContainers() {
       toast.info(`Upgrading container "${name}" (pulling image & re-creating)...`, 15000);
       setActionLoading((prev) => ({ ...prev, [id]: "upgrading" }));
       try {
-        await containerClient.upgradeContainer({ id });
-        toast.success(`Container "${name}" upgraded successfully.`);
+        const res = await containerClient.upgradeContainer({ id });
+        if (res.previousImageId === res.currentImageId) {
+          // The pull brought nothing new: the server did not recreate it.
+          toast.success(`Container "${name}" is already up to date.`);
+        } else {
+          toast.success(`Container "${name}" upgraded successfully.`);
+        }
       } catch (err: unknown) {
         console.error("Upgrade container failed:", err);
         const msg = err instanceof Error ? err.message : "Failed to upgrade container";
